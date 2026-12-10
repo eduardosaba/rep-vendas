@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { createClient } from '@/lib/supabase/server';
 import { getGatewayConfig } from '@/lib/payments/config';
 import { resolveSubscriptionAccess } from '@/lib/auth/subscription-rules';
-import { AVAILABLE_PLANS } from '@/app/dashboard/fatura/actions';
+import { AVAILABLE_PLANS } from '@/lib/payments/plans';
 
 export const dynamic = 'force-dynamic';
 

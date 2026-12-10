@@ -23,8 +23,8 @@ import { toast } from 'sonner';
 import {
   getSubscriptionManagementData,
   cancelarAssinaturaUsuario,
-  type PlanOption,
 } from './actions';
+import type { PlanOption } from '@/lib/payments/plans';
 
 type BillingCycle = 'MONTHLY' | 'QUARTERLY' | 'SEMIANNUALLY' | 'YEARLY';
 
