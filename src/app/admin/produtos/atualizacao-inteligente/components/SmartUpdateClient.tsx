@@ -92,7 +92,6 @@ export function SmartUpdateClient({
   ]);
 
   // Step 4 State: Brand Filter (Spreadsheet Rows Filter)
-  const [brandFilterMode, setBrandFilterMode] = useState<'all' | 'specific'>('all');
   const [selectedBrandName, setSelectedBrandName] = useState<string>('');
   const [spreadsheetBrandColumn, setSpreadsheetBrandColumn] = useState<string>('');
 
@@ -103,6 +102,7 @@ export function SmartUpdateClient({
   // Step 6 State: Preview Results
   const [isPreviewing, setIsPreviewing] = useState(false);
   const [previewResult, setPreviewResult] = useState<PreviewEngineResult | null>(null);
+  const [previewSnapshot, setPreviewSnapshot] = useState<{ file: File; config: string } | null>(null);
   const [confirmationInput, setConfirmationInput] = useState('');
   const [omitUnmatched, setOmitUnmatched] = useState(true);
   const [omitNoChanges, setOmitNoChanges] = useState(true);
@@ -166,6 +166,13 @@ export function SmartUpdateClient({
     const selectedFile = e.target.files?.[0];
     if (!selectedFile) return;
 
+    setPreviewResult(null);
+    setPreviewSnapshot(null);
+    setConfirmationInput('');
+    setSelectedBrandName('');
+    setSpreadsheetBrandColumn('');
+    setMaxUnlockedStep(1);
+    setAnalyzeData(null);
     setFile(selectedFile);
     setIsAnalyzing(true);
     const fd = new FormData();
@@ -240,14 +247,15 @@ export function SmartUpdateClient({
   const getEngineConfig = (): EngineConfiguration => {
     return {
       sheetName: selectedSheet,
+      scope: { type: 'PLATFORM_GLOBAL' },
       identifier: {
         spreadsheetColumn,
         dbField,
         normalizations,
       },
       brandScope: {
-        mode: brandFilterMode,
-        selectedBrandName: brandFilterMode === 'specific' ? selectedBrandName : undefined,
+        mode: 'specific',
+        selectedBrandName: selectedBrandName.trim(),
         spreadsheetBrandColumn: spreadsheetBrandColumn || undefined,
       },
       userScope: {
@@ -267,6 +275,18 @@ export function SmartUpdateClient({
       return;
     }
 
+    if (!selectedBrandName.trim()) {
+      toast.warning('Selecione uma marca específica.');
+      return;
+    }
+    if (userFilterMode === 'specific' && selectedUsers.length === 0) {
+      toast.warning('Selecione pelo menos um usuário.');
+      return;
+    }
+    setPreviewResult(null);
+    setPreviewSnapshot(null);
+    setConfirmationInput('');
+    setMaxUnlockedStep(5);
     setIsPreviewing(true);
     const fd = new FormData();
     fd.append('file', file);
@@ -280,13 +300,23 @@ export function SmartUpdateClient({
       return;
     }
 
+    setPreviewSnapshot({ file, config: configStr });
     setPreviewResult(res);
     advanceToStep(6);
   };
 
   // Run Batch Execution
   const handleStartExecution = async () => {
-    if (!file || !previewResult) return;
+    if (!file || !previewResult || !previewSnapshot || isExecuting) return;
+    if (previewSnapshot.file !== file || previewSnapshot.config !== JSON.stringify(getEngineConfig())) {
+      setPreviewResult(null);
+      setPreviewSnapshot(null);
+      setConfirmationInput('');
+      setMaxUnlockedStep(5);
+      setStep(5);
+      toast.warning('Configuração alterada. Gere um novo preview antes de executar.');
+      return;
+    }
     if (previewResult.criticalConfirmationRequired && confirmationInput.trim().toUpperCase() !== 'ATUALIZAR') {
       toast.warning('Por favor, digite ATUALIZAR para confirmar a execução.');
       return;
@@ -295,7 +325,7 @@ export function SmartUpdateClient({
     advanceToStep(7);
     setIsExecuting(true);
 
-    const configStr = JSON.stringify(getEngineConfig());
+    const configStr = previewSnapshot.config;
     const metrics = {
       matchedProducts: previewResult.matchedProducts || 0,
       affectedOrganizations: previewResult.affectedOrganizations || 0,
@@ -756,38 +786,11 @@ export function SmartUpdateClient({
           </div>
 
           <div className="space-y-4">
-            <label className="flex items-start gap-3 p-4 border rounded-xl cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800">
-              <input
-                type="radio"
-                name="brandFilterMode"
-                value="all"
-                checked={brandFilterMode === 'all'}
-                onChange={() => {
-                  setBrandFilterMode('all');
-                  setSelectedBrandName('');
-                }}
-                className="mt-1 text-indigo-600"
-              />
-              <div>
-                <span className="block font-bold text-sm text-slate-900 dark:text-white">Todas as marcas da planilha</span>
-                <span className="block text-xs text-slate-500">Processa todas as linhas elegíveis presentes na planilha.</span>
-              </div>
-            </label>
-
-            <label className="flex items-start gap-3 p-4 border rounded-xl cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800">
-              <input
-                type="radio"
-                name="brandFilterMode"
-                value="specific"
-                checked={brandFilterMode === 'specific'}
-                onChange={() => setBrandFilterMode('specific')}
-                className="mt-1 text-indigo-600"
-              />
+            <div className="p-4 border rounded-xl">
               <div className="w-full">
                 <span className="block font-bold text-sm text-slate-900 dark:text-white">Uma marca específica</span>
                 <span className="block text-xs text-slate-500">Filtra as linhas da planilha para processar somente a marca selecionada.</span>
 
-                {brandFilterMode === 'specific' && (
                   <div className="mt-3 space-y-3">
                     <select
                       value={selectedBrandName}
@@ -820,9 +823,8 @@ export function SmartUpdateClient({
                       </div>
                     )}
                   </div>
-                )}
               </div>
-            </label>
+            </div>
           </div>
 
           <div className="flex justify-between pt-4 border-t border-slate-100 dark:border-slate-800">
@@ -831,8 +833,8 @@ export function SmartUpdateClient({
             </button>
             <button
               onClick={() => {
-                if (brandFilterMode === 'specific' && !selectedBrandName) {
-                  toast.warning('Selecione uma marca específica ou escolha "Todas as marcas da planilha".');
+                if (!selectedBrandName.trim()) {
+                  toast.warning('Selecione uma marca específica.');
                   return;
                 }
                 advanceToStep(5);
@@ -1302,6 +1304,8 @@ export function SmartUpdateClient({
                 setFile(null);
                 setAnalyzeData(null);
                 setPreviewResult(null);
+                setPreviewSnapshot(null);
+                setConfirmationInput('');
               }}
               className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-6 py-2.5 rounded-xl text-xs transition-colors shadow-sm"
             >
@@ -1321,7 +1325,7 @@ export function SmartUpdateClient({
               <p><strong>1. Arquivo:</strong> Selecione a planilha Excel com seus dados.</p>
               <p><strong>2. Identificação:</strong> Escolha a coluna da planilha e o campo equivalente na tabela <code className="font-mono">products</code> (ex: reference_code).</p>
               <p><strong>3. Campos a Atualizar:</strong> Adicione os campos que deseja alterar (preço, ativo, lançamento, etc.).</p>
-              <p><strong>4. Marca:</strong> Escolha todas as marcas ou uma marca específica para filtrar as linhas da planilha.</p>
+              <p><strong>4. Marca:</strong> Selecione uma marca específica por processamento, para filtrar as linhas da planilha e os produtos de destino.</p>
               <p><strong>5. Usuários:</strong> Escolha todos os usuários ou contas específicas para receber o update.</p>
               <p><strong>6. Preview:</strong> Confira o número exato de produtos e organizações encontrados antes de executar.</p>
               <p><strong>7. Execução &amp; 8. Resultado:</strong> Processamento em lotes seguros com opção de desfazimento (rollback).</p>
