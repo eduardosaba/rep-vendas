@@ -17,34 +17,44 @@ import {
 } from 'lucide-react';
 import {
   analyzeSpreadsheetAction,
+  detectDestinationBrandsAction,
+  getEligibleProductUpdateUsersAction,
   createJobAction,
+  previewMultiBrandAction,
+  createMultiBrandJobsAction,
   getJobFailuresAction,
   previewEngineAction,
   processBatchChunkAction,
   rollbackJobAction,
 } from '@/modules/product-update-engine/application/actions';
+import { estimateProductUpdateProgress, formatEstimatedDuration } from '@/modules/product-update-engine/domain/progress-estimate';
+import { canEstimateProductUpdate, formatProductUpdateDuration, getProductUpdateTiming } from '@/modules/product-update-engine/domain/progress-timing';
+import { retainEligibleCatalogOwners, type EligibleCatalogOwner } from '@/modules/product-update-engine/domain/eligible-users';
 import { UPDATE_FIELD_REGISTRY, TargetLayer, getFieldDefinition } from '@/modules/product-update-engine/domain/field-registry';
 import {
   AnalyzeSpreadsheetResult,
   EngineConfiguration,
   NormalizerRule,
+  OwnedJobProgress,
+  ProductUpdateTerminalSummary,
   PreviewEngineResult,
+  MultiBrandPreviewResult,
   StructuredOperationType,
   ValueSourceType,
 } from '@/modules/product-update-engine/domain/types';
 
 interface SmartUpdateClientProps {
   availableCompanies: { id: string; name: string }[];
-  availableUsers: { id: string; email: string; full_name?: string }[];
   availableBrands?: { id: string; name: string }[];
   availableScopes?: string[];
   userRole?: string;
   currentUserId?: string;
+  multiBrandEnabled?: boolean;
 }
 
 export function SmartUpdateClient({
-  availableUsers,
   availableBrands = [],
+  multiBrandEnabled = false,
 }: SmartUpdateClientProps) {
   // Step Tracker State
   const [step, setStep] = useState<number>(1);
@@ -56,7 +66,7 @@ export function SmartUpdateClient({
   };
 
   const handleStepClick = (targetStep: number) => {
-    if (isExecuting) return;
+    if (isExecuting || isPreviewing || (step === 7 && executionError)) return;
     if (targetStep <= maxUnlockedStep) {
       setStep(targetStep);
     }
@@ -93,14 +103,27 @@ export function SmartUpdateClient({
 
   // Step 4 State: Brand Filter (Spreadsheet Rows Filter)
   const [selectedBrandName, setSelectedBrandName] = useState<string>('');
+  const [sourceBrandValue, setSourceBrandValue] = useState('');
+  const [inferredBrands, setInferredBrands] = useState<string[]>([]);
+  const [isDetectingBrand, setIsDetectingBrand] = useState(false);
   const [spreadsheetBrandColumn, setSpreadsheetBrandColumn] = useState<string>('');
+  const [multiMode, setMultiMode] = useState(false);
+  const [multiMappings, setMultiMappings] = useState<Record<string, string[]>>({});
+  const [multiDetecting, setMultiDetecting] = useState<string | null>(null);
+  const [multiPreview, setMultiPreview] = useState<MultiBrandPreviewResult | null>(null);
+  const [multiSnapshot, setMultiSnapshot] = useState<{ file: File; signature: string } | null>(null);
 
   // Step 5 State: User Scope (Destination Products Filter)
   const [userFilterMode, setUserFilterMode] = useState<'all' | 'specific'>('all');
   const [selectedUsers, setSelectedUsers] = useState<string[]>([]);
+  const [eligibleResult, setEligibleResult] = useState<{key:string; owners:EligibleCatalogOwner[]; error?:string} | null>(null);
+  const [eligibleLoading, setEligibleLoading] = useState(false);
+  const [eligibleRefresh, setEligibleRefresh] = useState(0);
+  const [ownerSearch, setOwnerSearch] = useState('');
 
   // Step 6 State: Preview Results
   const [isPreviewing, setIsPreviewing] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewResult, setPreviewResult] = useState<PreviewEngineResult | null>(null);
   const [previewSnapshot, setPreviewSnapshot] = useState<{ file: File; config: string } | null>(null);
   const [confirmationInput, setConfirmationInput] = useState('');
@@ -112,6 +135,13 @@ export function SmartUpdateClient({
   const [isExecuting, setIsExecuting] = useState(false);
   const [progressPercent, setProgressPercent] = useState(0);
   const [execStats, setExecStats] = useState({ processed: 0, applied: 0, skipped: 0, failed: 0 });
+
+  const [executionMessage, setExecutionMessage] = useState('');
+  const [executionError, setExecutionError] = useState<string | null>(null);
+  const [liveProgress, setLiveProgress] = useState<OwnedJobProgress | null>(null);
+  const [terminalSummary, setTerminalSummary] = useState<ProductUpdateTerminalSummary | null>(null);
+  const [progressObservedAt, setProgressObservedAt] = useState<number | null>(null);
+  const [progressConnectionError, setProgressConnectionError] = useState(false);
 
   // Step 8 State: Rollback & Failure Details
   const [isRollingBack, setIsRollingBack] = useState(false);
@@ -128,23 +158,136 @@ export function SmartUpdateClient({
     }
   }, [step, jobId]);
 
-  // Auto-detect brand column and unique brand values from sample spreadsheet rows
-  const detectedBrandsInSpreadsheet = useMemo(() => {
-    const brandSet = new Set<string>();
-
-    if (analyzeData?.sampleRows && analyzeData.sampleRows.length > 0) {
-      const detectedCol = spreadsheetBrandColumn || analyzeData.columns.find((c) => /marca|brand|fabricante/i.test(c.name))?.name;
-      if (detectedCol) {
-        analyzeData.sampleRows.forEach((row) => {
-          const val = row[detectedCol];
-          if (val) brandSet.add(String(val).trim());
+  // GET polling uses a separate HTTP request, not the client Server Action queue.
+  React.useEffect(() => {
+    if (step !== 7 || !jobId) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let activeController: AbortController | undefined;
+    async function poll() {
+      const controller = new AbortController();
+      activeController = controller;
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      try {
+        const response = await fetch(`/admin/produtos/atualizacao-inteligente/progress?jobId=${encodeURIComponent(jobId!)}`, {
+          cache: 'no-store', signal: controller.signal,
         });
+        if (!response.ok) throw new Error('Progresso indisponível');
+        const progress: OwnedJobProgress = await response.json();
+        if (cancelled) return;
+        setLiveProgress(progress);
+        setProgressObservedAt(progress.observed_at ?? Date.now());
+        setProgressConnectionError(false);
+        if (['completed', 'partially_completed', 'failed'].includes(progress.status)) return;
+      } catch {
+        if (cancelled) return;
+        setProgressConnectionError(true);
+      } finally {
+        clearTimeout(timeout);
       }
+      if (!cancelled) timer = setTimeout(poll, 2500);
     }
+    void poll();
+    return () => {
+      cancelled = true;
+      activeController?.abort();
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [step, jobId]);
 
-    availableBrands.forEach((b) => brandSet.add(b.name));
-    return Array.from(brandSet).filter(Boolean).sort();
-  }, [analyzeData, spreadsheetBrandColumn, availableBrands]);
+  React.useEffect(() => {
+    if (step !== 7 || isExecuting || !liveProgress ||
+        !['completed', 'partially_completed', 'failed'].includes(liveProgress.status)) return;
+    setTerminalSummary({ status: liveProgress.status as ProductUpdateTerminalSummary['status'],
+      applied: liveProgress.changed_rows, unchanged: liveProgress.unchanged_rows,
+      conflicts: liveProgress.conflict_rows, failed: liveProgress.failed_rows });
+    setExecStats({ processed: liveProgress.next_row_index, applied: liveProgress.changed_rows,
+      skipped: liveProgress.unchanged_rows, failed: liveProgress.failed_rows + liveProgress.conflict_rows });
+    if (liveProgress.status === 'completed') {
+      setProgressPercent(100);
+      setExecutionError(null);
+    } else {
+      setExecutionError(liveProgress.error_message || 'O servidor concluiu o processamento com falhas.');
+    }
+    setMaxUnlockedStep(8);
+    setStep(8);
+  }, [step, isExecuting, liveProgress]);
+
+  const liveTerminal = !!liveProgress && ['completed', 'partially_completed', 'failed'].includes(liveProgress.status);
+  const livePercent = liveProgress?.status === 'completed' ? 100 : liveProgress?.expected_rows
+    ? Math.min(99, Math.max(progressPercent, Math.floor(100 * liveProgress.next_row_index / liveProgress.expected_rows))) : progressPercent;
+  const timing = liveProgress ? getProductUpdateTiming(liveProgress, progressObservedAt) : null;
+
+  const estimate = liveProgress ? estimateProductUpdateProgress({
+    status: canEstimateProductUpdate(liveProgress, progressObservedAt) ? liveProgress.status : 'waiting', expectedRows: liveProgress.expected_rows,
+    completedRows: liveProgress.next_row_index, startedAt: liveProgress.started_at,
+    observedAt: progressObservedAt, connectionError: progressConnectionError,
+  }) : null;
+
+  // Only show brands from the complete selected sheet when a brand column exists.
+  const brandSummaries = analyzeData?.brandSummaries || [];
+  const brandSummary = brandSummaries.find(b => b.column === spreadsheetBrandColumn);
+  const detectedBrandsInSpreadsheet = useMemo(() => {
+    return Array.from(new Set([...availableBrands.map(b => b.name.trim().toUpperCase()), ...inferredBrands].filter(Boolean))).sort();
+  }, [availableBrands, inferredBrands]);
+
+  const multiSources = brandSummary ? brandSummary.brands.map(b => ({ name: b.name, rows: b.rows })) :
+    brandSummaries.length ? [] : [{ name: '', rows: analyzeData?.totalRows || 0 }];
+  const selectedMultiMappings = multiSources.filter(source => (multiMappings[source.name] || []).length).map(source => ({
+    sourceValue: spreadsheetBrandColumn ? source.name : null, destinationBrands: [...multiMappings[source.name]].sort(),
+  }));
+  const destinationBrandKey = JSON.stringify([...new Set((multiMode ? selectedMultiMappings.reduce<string[]>((all,m) => all.concat(m.destinationBrands), []) : [selectedBrandName]).map(b => b.trim().toUpperCase()).filter(Boolean))].sort());
+  const destinationBrands: string[] = JSON.parse(destinationBrandKey);
+  const eligibleOwners = eligibleResult?.key === destinationBrandKey && !eligibleResult.error && !eligibleLoading ? eligibleResult.owners : [];
+  const eligibilityReady = eligibleResult?.key === destinationBrandKey && !eligibleResult.error && !eligibleLoading;
+  const visibleOwners = eligibleOwners.filter(u => `${u.full_name} ${u.email}`.toLowerCase().includes(ownerSearch.trim().toLowerCase()));
+  // Re-entering step 5 refreshes the current catalog. Brand changes invalidate
+  // selections and previews; a late request cannot replace another brand list.
+  React.useEffect(() => {
+    setSelectedUsers([]); setEligibleResult(null); setOwnerSearch('');
+    setPreviewResult(null); setPreviewSnapshot(null); setMultiPreview(null); setMultiSnapshot(null); setConfirmationInput('');
+    setMaxUnlockedStep(current => Math.min(current,5));
+  }, [destinationBrandKey]);
+  React.useEffect(() => {
+    if (step !== 5) return;
+    let cancelled = false;
+    setEligibleLoading(true); setEligibleResult(null);
+    const requested: string[] = JSON.parse(destinationBrandKey);
+    if (!requested.length) { setEligibleLoading(false); return; }
+    getEligibleProductUpdateUsersAction(requested).then(result => {
+      if (cancelled) return;
+      setEligibleResult({key:destinationBrandKey,...result});
+      setSelectedUsers(ids => retainEligibleCatalogOwners(ids, result.error ? [] : result.owners));
+    }).catch(() => {
+      if (!cancelled) { setEligibleResult({key:destinationBrandKey,owners:[],error:'Consulta indisponível. Tente novamente.'}); setSelectedUsers([]); }
+    }).finally(() => { if (!cancelled) setEligibleLoading(false); });
+    return () => { cancelled=true; };
+  }, [step, destinationBrandKey, eligibleRefresh]);
+  const selectionValid = userFilterMode === 'all' || (eligibilityReady && selectedUsers.length > 0 && retainEligibleCatalogOwners(selectedUsers, eligibleOwners).length === selectedUsers.length);
+  function defaultMultiMappings(column: string): Record<string, string[]> {
+    const summary = brandSummaries.find(b => b.column === column);
+    const mappings: Record<string, string[]> = {};
+    for (const b of summary?.brands || []) mappings[b.name] = detectedBrandsInSpreadsheet.includes(b.name) ? [b.name] : [];
+    return mappings;
+  }
+  function changeMultiMode(enabled: boolean) {
+    setMultiMode(enabled); setMultiMappings(defaultMultiMappings(spreadsheetBrandColumn));
+    setPreviewResult(null); setPreviewSnapshot(null); setMultiPreview(null); setMultiSnapshot(null); setConfirmationInput(''); setMaxUnlockedStep(4);
+  }
+  async function detectMultiDestination(source: string) {
+    if (!file || !spreadsheetColumn || multiDetecting !== null) return;
+    setMultiDetecting(source);
+    try {
+      const fd = new FormData(); fd.append('file', file); fd.append('sheetName', selectedSheet);
+      const result = await detectDestinationBrandsAction(fd, spreadsheetColumn, dbField, spreadsheetBrandColumn || undefined, source || undefined);
+      if (result.error) { toast.error(result.error); return; }
+      setInferredBrands(old => [...new Set([...old, ...result.brands])]);
+      setMultiMappings(old => ({ ...old, [source]: result.brands }));
+      if (!result.brands.length) toast.warning('Nenhuma marca encontrada. Revise o identificador ou selecione o destino manualmente.');
+      else if (result.brands.length > 1) toast.warning('Múltiplas candidatas selecionadas. O preview validará cada referência e bloqueará ambiguidades.');
+    } catch { toast.error('Não foi possível identificar as marcas.'); }
+    finally { setMultiDetecting(null); }
+  }
 
   // Filter sample details according to user filter options
   const displayedSampleDetails = useMemo(() => {
@@ -164,19 +307,27 @@ export function SmartUpdateClient({
   // Handle File Upload & Analysis
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const selectedFile = e.target.files?.[0];
-    if (!selectedFile) return;
+    if (selectedFile) await analyzeFile(selectedFile);
+  };
+
+  const analyzeFile = async (selectedFile: File, sheetName?: string) => {
 
     setPreviewResult(null);
     setPreviewSnapshot(null);
+    setMultiMode(false); setMultiMappings({}); setMultiPreview(null); setMultiSnapshot(null);
     setConfirmationInput('');
     setSelectedBrandName('');
     setSpreadsheetBrandColumn('');
+    setSourceBrandValue('');
+    setInferredBrands([]);
     setMaxUnlockedStep(1);
     setAnalyzeData(null);
+    setStep(1);
     setFile(selectedFile);
     setIsAnalyzing(true);
     const fd = new FormData();
     fd.append('file', selectedFile);
+    if (sheetName) fd.append('sheetName', sheetName);
 
     const res = await analyzeSpreadsheetAction(fd);
     setIsAnalyzing(false);
@@ -212,8 +363,16 @@ export function SmartUpdateClient({
         setDbField('reference_code');
       }
 
-      const brandCol = res.columns.find((c) => /marca|brand|fabricante/i.test(c.name))?.name;
-      if (brandCol) setSpreadsheetBrandColumn(brandCol);
+      const summaries = res.brandSummaries || [];
+      if (summaries.length === 1) {
+        const summary = summaries[0];
+        setSpreadsheetBrandColumn(summary.column);
+        if (summary.brands.length === 1 && summary.missingRows === 0) {
+          const label = summary.brands[0].name;
+          setSourceBrandValue(label);
+          if (availableBrands.some(b => b.name.trim().toUpperCase() === label)) setSelectedBrandName(label);
+        }
+      }
 
       // Auto-detect action columns
       const detectedActions: typeof actions = [];
@@ -243,6 +402,21 @@ export function SmartUpdateClient({
     advanceToStep(2);
   };
 
+  const detectDestination = async () => {
+    if (!file || !spreadsheetColumn || isDetectingBrand) return;
+    setIsDetectingBrand(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('sheetName', selectedSheet);
+      const res = await detectDestinationBrandsAction(fd, spreadsheetColumn, dbField, spreadsheetBrandColumn, sourceBrandValue);
+      if (res.error) { toast.error(res.error); return; }
+      setInferredBrands(res.brands);
+      if (res.brands.length === 1 && !selectedBrandName) setSelectedBrandName(res.brands[0]);
+      else if (res.brands.length !== 1) toast.warning('Confirme a marca de destino: identificação ausente ou ambígua.');
+    } finally { setIsDetectingBrand(false); }
+  };
+
   // Build EngineConfiguration
   const getEngineConfig = (): EngineConfiguration => {
     return {
@@ -257,6 +431,7 @@ export function SmartUpdateClient({
         mode: 'specific',
         selectedBrandName: selectedBrandName.trim(),
         spreadsheetBrandColumn: spreadsheetBrandColumn || undefined,
+        spreadsheetBrandValue: sourceBrandValue || undefined,
       },
       userScope: {
         mode: userFilterMode,
@@ -266,36 +441,79 @@ export function SmartUpdateClient({
     };
   };
 
+  const getMultiRequest = () => ({
+    config: JSON.stringify({ ...getEngineConfig(), brandScope: { mode: 'specific', selectedBrandName: '', spreadsheetBrandColumn: spreadsheetBrandColumn || undefined } }),
+    mappings: selectedMultiMappings,
+  });
+  const handleMultiPreview = async () => {
+    if (!file || !multiBrandEnabled || multiDetecting !== null || isPreviewing) return;
+    if ((brandSummaries.length > 0 && !brandSummary) || !selectedMultiMappings.length) { toast.warning('Confirme a coluna e pelo menos uma marca de destino.'); return; }
+    if (!selectionValid) { toast.warning('Selecione usuários elegíveis na etapa 5.'); return; }
+    setPreviewResult(null); setPreviewSnapshot(null); setMultiPreview(null); setMultiSnapshot(null);
+    setConfirmationInput(''); setMaxUnlockedStep(5); setPreviewError(null); setIsPreviewing(true);
+    try {
+      const fd = new FormData(); fd.append('file', file);
+      const request = getMultiRequest();
+      const result = await previewMultiBrandAction(fd, request.config, request.mappings);
+      if (result.error) { setPreviewError(result.error); toast.error(result.error); return; }
+      setMultiPreview(result); setMultiSnapshot({ file, signature: JSON.stringify(request) }); advanceToStep(6);
+    } catch (error) { setPreviewError(error instanceof Error ? error.message : 'Falha ao gerar a prévia.'); }
+    finally { setIsPreviewing(false); }
+  };
+  const handleStartMultiExecution = async () => {
+    if (!file || !multiPreview?.importId || !multiPreview.fileHash || !multiSnapshot || isExecuting || multiPreview.summary?.ambiguousRows) return;
+    if (multiSnapshot.file !== file || multiSnapshot.signature !== JSON.stringify(getMultiRequest())) {
+      setMultiPreview(null); setMultiSnapshot(null); setConfirmationInput(''); setMaxUnlockedStep(5); setStep(5);
+      toast.warning('Configuração alterada. Gere uma nova prévia.'); return;
+    }
+    if (confirmationInput.trim().toUpperCase() !== 'ATUALIZAR') { toast.warning('Digite ATUALIZAR para confirmar.'); return; }
+    setIsExecuting(true); setPreviewError(null);
+    try {
+      const result = await createMultiBrandJobsAction(multiPreview.importId, multiPreview.fileHash, confirmationInput);
+      if (result.error || !result.importId) { setPreviewError(result.error || 'Aprovação não confirmada.'); return; }
+      if (result.warning) toast.warning(result.warning);
+      window.location.assign(`/admin/produtos/atualizacao-inteligente/monitor/grupo?importId=${encodeURIComponent(result.importId)}`);
+    } catch { setPreviewError('A resposta do servidor não foi confirmada. Consulte o monitor antes de repetir.'); }
+    finally { setIsExecuting(false); }
+  };
+
   // Run Preview
   const handleRunPreview = async () => {
-    if (!file) return;
+    if (!file || isDetectingBrand) return;
 
     if (!spreadsheetColumn) {
       toast.warning('Por favor, selecione a coluna da planilha usada para identificar o produto.');
       return;
     }
 
-    if (!selectedBrandName.trim()) {
-      toast.warning('Selecione uma marca específica.');
+    if (multiMode) { await handleMultiPreview(); return; }
+
+    if (brandSummaries.length && !brandSummary) {
+      toast.warning('Confirme a coluna de marca da planilha.');
       return;
     }
-    if (userFilterMode === 'specific' && selectedUsers.length === 0) {
-      toast.warning('Selecione pelo menos um usuário.');
+    if (!selectedBrandName.trim() || (brandSummary && !sourceBrandValue)) {
+      toast.warning('Confirme a identificação de origem e a marca de destino.');
+      return;
+    }
+    if (!selectionValid) {
+      toast.warning('Selecione usuários elegíveis na etapa 5.');
       return;
     }
     setPreviewResult(null);
     setPreviewSnapshot(null);
     setConfirmationInput('');
     setMaxUnlockedStep(5);
+    setPreviewError(null);
     setIsPreviewing(true);
+    try {
     const fd = new FormData();
     fd.append('file', file);
 
     const configStr = JSON.stringify(getEngineConfig());
     const res = await previewEngineAction(fd, configStr);
-    setIsPreviewing(false);
-
     if (res.error) {
+      setPreviewError(res.error);
       toast.error(res.error);
       return;
     }
@@ -303,11 +521,22 @@ export function SmartUpdateClient({
     setPreviewSnapshot({ file, config: configStr });
     setPreviewResult(res);
     advanceToStep(6);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Falha ao gerar a prévia.';
+      setPreviewError(message);
+      toast.error(message);
+    } finally {
+      setIsPreviewing(false);
+    }
   };
 
   // Run Batch Execution
   const handleStartExecution = async () => {
     if (!file || !previewResult || !previewSnapshot || isExecuting) return;
+    if (!previewResult.matchedProducts || !previewResult.changedProducts) {
+      toast.warning('Não existem produtos com alterações elegíveis.');
+      return;
+    }
     if (previewSnapshot.file !== file || previewSnapshot.config !== JSON.stringify(getEngineConfig())) {
       setPreviewResult(null);
       setPreviewSnapshot(null);
@@ -322,8 +551,21 @@ export function SmartUpdateClient({
       return;
     }
 
+    setJobId(null);
+    setLiveProgress(null);
+    setTerminalSummary(null);
+    setProgressObservedAt(null);
+    setProgressConnectionError(false);
+    setProgressPercent(0);
+    setExecStats({ processed: 0, applied: 0, skipped: 0, failed: 0 });
+    setRollbackResult(null);
+    setJobFailures([]);
+    setShowFailureDetails(false);
+    setExecutionError(null);
+    setExecutionMessage('Criando novo processamento...');
     advanceToStep(7);
     setIsExecuting(true);
+    try {
 
     const configStr = previewSnapshot.config;
     const metrics = {
@@ -341,17 +583,25 @@ export function SmartUpdateClient({
       previewResult.totalRows,
       configStr,
       previewResult.fileHash,
-      metrics
+      metrics,
+      previewResult.planId,
+      confirmationInput
     );
 
     if (createRes.error || !createRes.jobId) {
-      toast.error(createRes.error || 'Erro ao criar o job de atualização.');
-      setIsExecuting(false);
+      const message = createRes.error || 'Erro ao criar o job de atualização.';
+      toast.error(message);
+      setExecutionError(message);
       return;
     }
 
     const currentJobId = createRes.jobId;
     setJobId(currentJobId);
+    if (createRes.background) {
+      if (createRes.dispatchWarning) toast.warning(createRes.dispatchWarning);
+      window.location.assign(`/admin/produtos/atualizacao-inteligente/monitor?jobId=${encodeURIComponent(currentJobId)}`);
+      return;
+    }
 
     const chunkSize = 200;
     const targetTotalRows = previewResult.eligibleRows ?? previewResult.totalRows;
@@ -359,37 +609,60 @@ export function SmartUpdateClient({
     let totalApplied = 0;
     let totalSkipped = 0;
     let totalFailed = 0;
-    let executionFailed = false;
+    let executionCompleted = false;
 
     for (let rowIndex = 0; rowIndex < targetTotalRows; rowIndex += chunkSize) {
       const fd = new FormData();
-      fd.append('file', file);
+      if (!previewResult.planId) fd.append('file', file);
 
+      setExecutionMessage(`Processando linhas ${rowIndex + 1}–${Math.min(rowIndex + chunkSize, targetTotalRows)} de ${targetTotalRows} (lote ${Math.floor(rowIndex / chunkSize) + 1}/${Math.ceil(targetTotalRows / chunkSize)}).`);
       const chunkRes = await processBatchChunkAction(currentJobId, rowIndex, chunkSize, fd);
-      if (chunkRes.error) {
-        toast.error(`Erro no lote ${rowIndex}: ${chunkRes.error}`);
-        executionFailed = true;
-        break;
-      }
-
       totalProcessed += chunkRes.processed;
       totalApplied += chunkRes.applied;
       totalSkipped += chunkRes.skipped;
       totalFailed += chunkRes.failed;
 
       setExecStats({ processed: totalProcessed, applied: totalApplied, skipped: totalSkipped, failed: totalFailed });
-      setProgressPercent(Math.min(100, Math.round((totalProcessed / Math.max(1, targetTotalRows)) * 100)));
-
-      if (chunkRes.isCompleted) break;
+      setProgressPercent(Math.min(99, Math.floor((totalProcessed / Math.max(1, targetTotalRows)) * 100)));
+      if (chunkRes.terminal) {
+        const terminal = chunkRes.terminal;
+        setTerminalSummary(terminal);
+        setExecStats({ processed: totalProcessed, applied: terminal.applied,
+          skipped: terminal.unchanged, failed: terminal.failed + terminal.conflicts });
+        if (terminal.status === 'completed') {
+          setProgressPercent(100);
+          setExecutionMessage('Processamento finalizado pelo servidor.');
+        } else {
+          setExecutionError(chunkRes.error || 'O servidor concluiu o processamento com falhas.');
+        }
+        advanceToStep(8);
+        return;
+      }
+      if (chunkRes.error) {
+        setExecutionError(chunkRes.error);
+        toast.error(`Erro no lote ${rowIndex}: ${chunkRes.error}`);
+        return;
+      }
+      if (chunkRes.isCompleted) {
+        executionCompleted = true;
+        break;
+      }
     }
 
-    setIsExecuting(false);
-
-    if (executionFailed) {
+    if (!executionCompleted) {
+      setExecutionError('Conclusão não confirmada pelo servidor. Consulte o histórico antes de repetir.');
       return;
     }
-
+    setProgressPercent(100);
+    setExecutionMessage('Processamento finalizado pelo servidor.');
     advanceToStep(8);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Falha de comunicação com o servidor.';
+      setExecutionError(message);
+      toast.error(message);
+    } finally {
+      setIsExecuting(false);
+    }
   };
 
   // Rollback Job
@@ -405,6 +678,9 @@ export function SmartUpdateClient({
 
   return (
     <div className="space-y-6">
+      <div className="flex justify-end">
+        <a href="/admin/produtos/atualizacao-inteligente/monitor" target="_blank" rel="noopener noreferrer" className="text-sm font-medium text-indigo-600 dark:text-indigo-400 underline">Acompanhar meus processamentos</a>
+      </div>
       {/* STEPPER HEADER */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm flex flex-col md:flex-row items-stretch md:items-center justify-between gap-4">
         <div className="flex items-center gap-1.5 overflow-x-auto text-xs font-semibold scrollbar-none py-1">
@@ -497,7 +773,7 @@ export function SmartUpdateClient({
             {analyzeData.sheets.length > 1 && (
               <select
                 value={selectedSheet}
-                onChange={(e) => setSelectedSheet(e.target.value)}
+                onChange={(e) => { if (file) void analyzeFile(file, e.target.value); }}
                 className="text-xs border rounded-lg p-2 dark:bg-slate-800 dark:border-slate-700"
               >
                 {analyzeData.sheets.map((s) => (
@@ -770,7 +1046,7 @@ export function SmartUpdateClient({
             <button onClick={() => setStep(2)} className="px-4 py-2 text-slate-600 text-sm hover:underline font-medium">
               Voltar
             </button>
-            <button onClick={() => advanceToStep(4)} className="bg-indigo-600 hover:bg-indigo-700 text-white font-medium px-5 py-2.5 rounded-xl text-sm flex items-center gap-2">
+            <button onClick={() => { advanceToStep(4); if (!selectedBrandName && (!multiBrandEnabled || brandSummary?.brands.length === 1)) void detectDestination(); }} className="bg-indigo-600 hover:bg-indigo-700 text-white font-medium px-5 py-2.5 rounded-xl text-sm flex items-center gap-2">
               Avançar para Marca <ArrowRight size={16} />
             </button>
           </div>
@@ -785,11 +1061,48 @@ export function SmartUpdateClient({
             <p className="text-xs text-slate-500">A marca é usada para filtrar as linhas da planilha que serão processadas antes do Preview.</p>
           </div>
 
+          {multiBrandEnabled && <label className="flex items-center gap-2 text-sm font-semibold"><input type="checkbox" checked={multiMode} disabled={isDetectingBrand || multiDetecting !== null} onChange={e => changeMultiMode(e.target.checked)} /> Processar várias marcas da mesma planilha</label>}
+          {multiMode ? <div className="space-y-4">
+            <p className="text-sm text-slate-500">Vincule os rótulos do fornecedor às marcas reais cadastradas. Um rótulo pode ter várias marcas candidatas; cada referência será atribuída a apenas uma. Rótulos sem seleção ficam fora da importação.</p>
+            {brandSummaries.length > 0 && <label className="block text-sm">Coluna de marca
+              <select className="block w-full border rounded p-2 dark:bg-slate-800" value={spreadsheetBrandColumn} disabled={multiDetecting !== null} onChange={e => { setSpreadsheetBrandColumn(e.target.value); setMultiMappings(defaultMultiMappings(e.target.value)); }}>
+                <option value="">Selecione a coluna</option>{brandSummaries.map(c => <option key={c.column} value={c.column}>{c.column}</option>)}
+              </select>
+            </label>}
+            {brandSummary && <p className="text-xs text-slate-500">{brandSummary.missingRows} linhas sem marca serão destacadas e excluídas.</p>}
+            <div className="flex flex-wrap gap-2">
+              <button type="button" disabled={multiDetecting !== null} className="rounded border px-3 py-2 text-xs" onClick={() => setMultiMappings(defaultMultiMappings(spreadsheetBrandColumn))}>Selecionar correspondências de nome</button>
+              <button type="button" disabled={multiDetecting !== null} className="rounded border px-3 py-2 text-xs" onClick={() => setMultiMappings({})}>Limpar seleção</button>
+            </div>
+            {multiSources.map(source => <div key={source.name} className="rounded-xl border p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2"><strong className="text-sm">{source.name || 'Sem coluna de marca'} · {source.rows} linhas</strong>
+                <button type="button" disabled={multiDetecting !== null} className="text-xs text-indigo-600 underline" onClick={() => void detectMultiDestination(source.name)}>{multiDetecting === source.name ? 'Identificando…' : 'Identificar marcas pelas referências'}</button>
+              </div>
+              <label className="block text-xs">Marcas de destino ({(multiMappings[source.name] || []).length} selecionadas)
+                <select multiple size={Math.min(6, Math.max(2, detectedBrandsInSpreadsheet.length))} disabled={multiDetecting !== null} className="block w-full border rounded p-2 dark:bg-slate-800" value={multiMappings[source.name] || []}
+                  onChange={e => { const choices = Array.from(e.currentTarget.selectedOptions).map(o => o.value); setMultiMappings(old => ({ ...old, [source.name]: choices })); }}>
+                  {detectedBrandsInSpreadsheet.map(brand => <option key={brand} value={brand}>{brand}</option>)}
+                </select>
+              </label>
+              <p className="text-xs text-slate-500">Ctrl/⌘ permite selecionar várias opções no desktop. Sem seleção, o rótulo não será processado.</p>
+              {(multiMappings[source.name] || []).length > 0 && <p className="text-xs font-medium">{multiMappings[source.name].join(', ')}</p>}
+            </div>)}
+            <p className="text-sm font-semibold">{selectedMultiMappings.length} rótulo(s) selecionado(s) · {new Set(selectedMultiMappings.reduce<string[]>((brands,m) => brands.concat(m.destinationBrands), [])).size} marca(s) de destino</p>
+          </div> : (
           <div className="space-y-4">
             <div className="p-4 border rounded-xl">
               <div className="w-full">
-                <span className="block font-bold text-sm text-slate-900 dark:text-white">Uma marca específica</span>
-                <span className="block text-xs text-slate-500">Filtra as linhas da planilha para processar somente a marca selecionada.</span>
+                <span className="block font-bold text-sm text-slate-900 dark:text-white">Confirme a marca de destino cadastrada</span>
+                {brandSummary && <p className="text-xs text-slate-500 mt-1">{brandSummary.brands.length} marca(s) na aba inteira; {brandSummary.missingRows} linha(s) sem marca (não serão processadas).</p>}
+                {brandSummaries.length === 0 && <p className="text-xs text-amber-700 mt-1">Nenhuma coluna de marca reconhecida. Confirme manualmente a marca; todas as linhas serão consideradas para ela.</p>}
+                <span className="block text-xs text-slate-500">A identificação de origem pode ser diferente da marca cadastrada.</span>
+                {brandSummary && <label className="block text-xs mt-3">Identificação de origem na planilha
+                  <select className="block w-full border rounded p-2" value={sourceBrandValue} onChange={e => { setSourceBrandValue(e.target.value); setSelectedBrandName(''); }}>
+                    <option value="">Selecione a identificação de origem</option>
+                    {brandSummary.brands.map(b => <option key={b.name} value={b.name}>{b.name} ({b.rows} linhas)</option>)}
+                  </select>
+                </label>}
+                <button type="button" disabled={isDetectingBrand} onClick={() => void detectDestination()} className="text-xs underline mt-2">{isDetectingBrand ? 'Buscando marcas...' : 'Identificar marca pelas referências'}</button>
 
                   <div className="mt-3 space-y-3">
                     <select
@@ -810,14 +1123,19 @@ export function SmartUpdateClient({
                         <span>Coluna de marca na planilha: </span>
                         <select
                           value={spreadsheetBrandColumn}
-                          onChange={(e) => setSpreadsheetBrandColumn(e.target.value)}
+                          onChange={(e) => {
+                             const column = e.target.value;
+                             const summary = brandSummaries.find(b => b.column === column);
+                             setSpreadsheetBrandColumn(column);
+                             const label = summary?.brands.length === 1 && summary.missingRows === 0 ? summary.brands[0].name : '';
+                             setSourceBrandValue(label);
+                             setSelectedBrandName(availableBrands.some(b => b.name.trim().toUpperCase() === label) ? label : '');
+                           }}
                           className="border rounded p-1 dark:bg-slate-800 text-xs ml-1"
                         >
-                          <option value="">Auto-detectar</option>
-                          {analyzeData.columns.map((c) => (
-                            <option key={c.name} value={c.name}>
-                              {c.name}
-                            </option>
+                          <option value="">{brandSummaries.length ? 'Selecione a coluna' : 'Sem coluna reconhecida'}</option>
+                          {brandSummaries.map((c) => (
+                            <option key={c.column} value={c.column}>{c.column}</option>
                           ))}
                         </select>
                       </div>
@@ -826,14 +1144,18 @@ export function SmartUpdateClient({
               </div>
             </div>
           </div>
-
+          )}
           <div className="flex justify-between pt-4 border-t border-slate-100 dark:border-slate-800">
             <button onClick={() => setStep(3)} className="px-4 py-2 text-slate-600 text-sm hover:underline font-medium">
               Voltar
             </button>
             <button
               onClick={() => {
-                if (!selectedBrandName.trim()) {
+                if (multiMode) {
+                  if (multiDetecting !== null || (brandSummaries.length > 0 && !brandSummary) || !selectedMultiMappings.length) { toast.warning('Confirme os mapeamentos de marca.'); return; }
+                  advanceToStep(5); return;
+                }
+                if (isDetectingBrand || (brandSummaries.length > 0 && (!brandSummary || !sourceBrandValue)) || !selectedBrandName.trim()) {
                   toast.warning('Selecione uma marca específica.');
                   return;
                 }
@@ -855,66 +1177,51 @@ export function SmartUpdateClient({
             <p className="text-xs text-slate-500">Defina quais contas/usuários proprietários dos produtos serão afetados pela atualização.</p>
           </div>
 
-          <div className="space-y-4">
+          <fieldset disabled={isPreviewing} className="space-y-4">
+            <div className="rounded-xl border p-3 space-y-2 text-sm">
+              <p className="font-semibold">Destino: {destinationBrands.join(' · ') || 'Nenhuma marca'}</p>
+              {eligibleLoading && <p role="status" className="text-slate-500">Consultando catálogos elegíveis…</p>}
+              {eligibleResult?.key === destinationBrandKey && eligibleResult.error && <p role="alert" className="text-rose-600">{eligibleResult.error}</p>}
+              {eligibilityReady && <p>{eligibleOwners.length} conta(s) elegível(is) · {eligibleOwners.reduce((n,u) => n+u.totalProducts,0).toLocaleString('pt-BR')} produtos vinculados (ativos e inativos).</p>}
+              {eligibilityReady && !eligibleOwners.length && <p className="text-amber-700">Nenhum proprietário com essas marcas. O escopo global ainda pode conter produtos sem proprietário.</p>}
+              <button type="button" disabled={eligibleLoading} onClick={() => {setEligibleResult(null); setEligibleRefresh(n => n+1);}} className="text-indigo-600 underline disabled:opacity-50">Atualizar lista de catálogos</button>
+              <p className="text-xs text-slate-500">A contagem indica produtos vinculados, não alterações previstas na planilha.</p>
+            </div>
             <label className="flex items-start gap-3 p-4 border rounded-xl cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800">
-              <input
-                type="radio"
-                name="userFilterMode"
-                value="all"
-                checked={userFilterMode === 'all'}
-                onChange={() => {
-                  setUserFilterMode('all');
-                  setSelectedUsers([]);
-                }}
-                className="mt-1 text-indigo-600"
-              />
-              <div>
-                <span className="block font-bold text-sm text-slate-900 dark:text-white">Todos os usuários que possuem essa marca</span>
-                <span className="block text-xs text-slate-500">Atualiza os produtos em todas as organizações/contas existentes (Org A, Org B, Org C...).</span>
-              </div>
+              <input type="radio" name="userFilterMode" value="all" checked={userFilterMode === 'all'} onChange={() => {setUserFilterMode('all'); setSelectedUsers([]);}} className="mt-1 text-indigo-600" />
+              <span><span className="block font-bold text-sm">Todos os catálogos das marcas selecionadas</span><span className="block text-xs text-slate-500">Preserva o escopo global existente, inclusive produtos sem proprietário, quando aplicável.</span></span>
             </label>
+            <div className="border rounded-xl p-4 space-y-3">
+              <label className="flex items-start gap-3 cursor-pointer">
+                <input type="radio" name="userFilterMode" value="specific" checked={userFilterMode === 'specific'} onChange={() => setUserFilterMode('specific')} className="mt-1 text-indigo-600" />
+                <span><span className="block font-bold text-sm">Selecionar representantes / contas específicas</span><span className="block text-xs text-slate-500">Somente proprietários de produtos de pelo menos uma marca selecionada.</span></span>
+              </label>
+              {userFilterMode === 'specific' && <div className="space-y-3">
+                <input aria-label="Buscar representante" placeholder="Buscar por nome ou e-mail" value={ownerSearch} onChange={e => setOwnerSearch(e.target.value)} className="w-full rounded-lg border bg-transparent p-2 text-sm" />
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <button type="button" disabled={!eligibilityReady || !eligibleOwners.length} onClick={() => setSelectedUsers(eligibleOwners.map(u=>u.id))} className="text-indigo-600 underline disabled:opacity-50">Selecionar todos os elegíveis</button>
+                  <button type="button" onClick={() => setSelectedUsers([])} className="text-indigo-600 underline">Limpar seleção</button>
+                  <span>{selectedUsers.length} selecionado(s) · {eligibleOwners.filter(u=>selectedUsers.includes(u.id)).reduce((n,u)=>n+u.totalProducts,0).toLocaleString('pt-BR')} produtos vinculados</span>
+                </div>
+                <div className="max-h-64 overflow-y-auto border rounded-xl p-2 space-y-1">
+                  {visibleOwners.map(u => <label key={u.id} className="flex items-start gap-2 text-sm cursor-pointer rounded p-2 hover:bg-slate-50 dark:hover:bg-slate-700">
+                    <input type="checkbox" checked={selectedUsers.includes(u.id)} onChange={e => {const checked = e.target.checked; setSelectedUsers(ids => checked ? [...new Set([...ids,u.id])] : ids.filter(id=>id!==u.id));}} className="mt-1" />
+                    <span><span className="block font-medium">{u.full_name || u.email || u.id}</span>{u.full_name && u.email && <span className="block text-xs text-slate-500">{u.email}</span>}<span className="block text-xs text-slate-500">{u.brands.map(b=>`${b.brand}: ${b.count.toLocaleString('pt-BR')}`).join(' · ')}</span></span>
+                  </label>)}
+                  {eligibilityReady && !visibleOwners.length && <p className="p-2 text-xs text-slate-500">{eligibleOwners.length ? 'Nenhum resultado para a busca.' : 'Nenhum representante elegível.'}</p>}
+                </div>
+              </div>}
+            </div>
+          </fieldset>
 
-            <label className="flex items-start gap-3 p-4 border rounded-xl cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800">
-              <input
-                type="radio"
-                name="userFilterMode"
-                value="specific"
-                checked={userFilterMode === 'specific'}
-                onChange={() => setUserFilterMode('specific')}
-                className="mt-1 text-indigo-600"
-              />
-              <div className="w-full">
-                <span className="block font-bold text-sm text-slate-900 dark:text-white">Selecionar usuários específicos</span>
-                <span className="block text-xs text-slate-500">Restringe a atualização exclusivamente aos produtos pertencentes aos usuários marcados.</span>
-
-                {userFilterMode === 'specific' && (
-                  <div className="mt-3 max-h-48 overflow-y-auto border border-slate-200 dark:border-slate-700 rounded-xl p-3 space-y-1.5 bg-white dark:bg-slate-800">
-                    {availableUsers.map((u) => (
-                      <label key={u.id} className="flex items-center gap-2 text-xs cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-700 p-1 rounded">
-                        <input
-                          type="checkbox"
-                          checked={selectedUsers.includes(u.id)}
-                          onChange={(e) => {
-                            if (e.target.checked) setSelectedUsers([...selectedUsers, u.id]);
-                            else setSelectedUsers(selectedUsers.filter((id) => id !== u.id));
-                          }}
-                        />
-                        <span>{u.full_name || u.email} ({u.email})</span>
-                      </label>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </label>
-          </div>
-
+          {previewError && <div role="alert" className="rounded-xl border border-rose-300 p-3 text-sm text-rose-700 dark:text-rose-300">{previewError}</div>}
           <div className="flex justify-between pt-4 border-t border-slate-100 dark:border-slate-800">
-            <button onClick={() => setStep(4)} className="px-4 py-2 text-slate-600 text-sm hover:underline font-medium">
+            <button disabled={isPreviewing} onClick={() => setStep(4)} className="px-4 py-2 text-slate-600 text-sm hover:underline font-medium">
               Voltar
             </button>
             <button
               onClick={handleRunPreview}
-              disabled={isPreviewing}
+              disabled={isPreviewing || !selectionValid}
               className="bg-indigo-600 hover:bg-indigo-700 text-white font-medium px-6 py-2.5 rounded-xl text-sm flex items-center gap-2 shadow-sm"
             >
               {isPreviewing ? <RefreshCw size={16} className="animate-spin" /> : 'Gerar Preview'}
@@ -924,7 +1231,42 @@ export function SmartUpdateClient({
       )}
 
       {/* STEP 6: PREVIEW */}
-      {step === 6 && previewResult && (
+      {step === 6 && multiMode && multiPreview && (
+        <div className="rounded-2xl border bg-white dark:bg-slate-900 p-6 space-y-5">
+          <h3 className="text-lg font-bold">Etapa 6: Preview consolidado por marca</h3>
+          {multiPreview.summary && <div className="grid grid-cols-2 md:grid-cols-3 gap-2 text-sm">
+            {[
+              ['Linhas da aba', multiPreview.summary.totalRows], ['Linhas atribuídas', multiPreview.summary.eligibleRows],
+              ['Sem marca na origem', multiPreview.summary.missingSourceRows], ['Rótulos não selecionados', multiPreview.summary.unselectedRows],
+              ['Sem correspondência de marca', multiPreview.summary.unresolvedRows], ['Ambíguas (bloqueantes)', multiPreview.summary.ambiguousRows],
+            ].map(([label,value]) => <div key={String(label)} className="border rounded p-3"><p className="text-xs text-slate-500">{label}</p><strong>{value}</strong></div>)}
+          </div>}
+          <p className="text-sm text-slate-500">Somente operações exibidas nas marcas abaixo serão aprovadas. As linhas excluídas não serão alteradas. Cada marca terá um job e rollback próprios.</p>
+          <div className="overflow-x-auto"><table className="w-full text-sm text-left"><thead><tr className="border-b"><th>Marca</th><th>Linhas</th><th>Encontradas</th><th>Produtos a alterar</th><th>Operações</th><th>Não encontradas</th><th>Inválidas</th></tr></thead><tbody>
+            {multiPreview.members.map(m => <tr key={m.brand} className="border-b"><td className="py-2 font-medium">{m.brand}</td><td>{m.eligibleRows}</td><td>{m.matchedRows}</td><td>{m.changedProducts}</td><td>{m.changedFields}</td><td>{m.notFoundRows}</td><td>{m.invalidRows}</td></tr>)}
+          </tbody></table></div>
+          <p className="font-semibold text-sm">Total de operações propostas: {multiPreview.members.reduce((sum,m) => sum + m.changedFields,0)}</p>
+          {multiPreview.members.filter(m => m.sampleDetails?.length).map(m => <details key={m.brand} className="rounded border p-3 text-sm"><summary>Exemplos de {m.brand}</summary>
+            {m.sampleDetails?.map(d => <div key={d.rowNumber} className="py-2 border-b last:border-0"><strong>Linha {d.rowNumber} — {d.reference || d.lookupKey || 'Identificador ausente'}</strong><p>{d.message || d.status}</p>
+              {d.proposedChanges.slice(0,5).map((c,i) => <p key={i} className="text-xs">{c.targetField}: {JSON.stringify(c.oldValue)} → {JSON.stringify(c.newValue)}</p>)}
+            </div>)}
+          </details>)}
+          {!!multiPreview.samples?.length && <details className="rounded border p-3 text-sm"><summary>Exemplos de linhas sem atribuição ou ambíguas</summary>
+            {multiPreview.samples.map(row => <p key={row.row} className="py-1">Linha {row.row} · {row.key || 'Sem identificador'} · {row.reason === 'ambiguous' ? `Ambígua: ${row.candidates.join(', ')}` : row.reason === 'no_match' ? 'Sem correspondência nas candidatas' : 'Sem marca de origem'}</p>)}
+          </details>}
+          {!!multiPreview.summary?.ambiguousRows && <p role="alert" className="rounded border border-amber-300 p-3 text-sm text-amber-700">Existem referências correspondentes a mais de uma marca candidata. Volte à etapa de marca ou troque o identificador por SKU/EAN e gere uma nova prévia.</p>}
+          {!multiPreview.importId && !multiPreview.summary?.ambiguousRows && <p className="text-sm text-slate-500">Nenhum plano executável foi gerado.</p>}
+          {multiPreview.importId && <label className="block text-sm">Confirme todas as operações listadas digitando ATUALIZAR
+            <input className="block w-full rounded border p-2 dark:bg-slate-800" value={confirmationInput} onChange={e => setConfirmationInput(e.target.value)} disabled={isExecuting} />
+          </label>}
+          {previewError && <p role="alert" className="text-sm text-rose-600">{previewError}</p>}
+          <div className="flex justify-between gap-3">
+            <button type="button" disabled={isExecuting} className="rounded border px-4 py-2 text-sm" onClick={() => setStep(4)}>Revisar marcas</button>
+            <button type="button" disabled={isExecuting || !multiPreview.importId || !!multiPreview.summary?.ambiguousRows || confirmationInput.trim().toUpperCase() !== 'ATUALIZAR'} onClick={() => void handleStartMultiExecution()} className="rounded bg-indigo-600 text-white px-4 py-2 text-sm disabled:opacity-50">{isExecuting ? 'Aprovando…' : 'Aprovar e processar em background'}</button>
+          </div>
+        </div>
+      )}
+      {step === 6 && !multiMode && previewResult && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-6 shadow-sm">
           <div className="pb-4 border-b border-slate-100 dark:border-slate-800">
             <h3 className="text-lg font-bold text-slate-900 dark:text-white">Etapa 6: Preview da Atualização</h3>
@@ -959,6 +1301,19 @@ export function SmartUpdateClient({
             </div>
           </div>
 
+          {previewResult.matchingDiagnostics && (
+            <div className="rounded-xl border p-3 text-xs space-y-1">
+              <strong>Diagnóstico de correspondência</strong>
+              <p>Marca: {previewResult.matchingDiagnostics.brand} | Campo: {previewResult.matchingDiagnostics.dbField} | Usuários: {previewResult.matchingDiagnostics.userMode === 'all' ? 'Todos' : 'Selecionados'}</p>
+              <p>Produtos candidatos: {previewResult.matchingDiagnostics.candidates} | Após filtros de segurança: {previewResult.matchingDiagnostics.scopedCandidates} | Chaves encontradas: {previewResult.matchingDiagnostics.uniqueLookupKeys}</p>
+            </div>
+          )}
+          {!!previewResult.repeatedIdentifiers && (
+            <div className="rounded-xl border p-3 text-sm">
+              <strong>{previewResult.repeatedIdentifiers} identificador(es) repetido(s)</strong> · {previewResult.consolidatedOperations ?? 0} propostas equivalentes consolidadas. Produtos e alterações são contados sem repetição por registro físico.
+            </div>
+          )}
+          {!previewResult.changedProducts && <p className="text-sm text-amber-700">Nenhuma alteração elegível. Revise os filtros e os identificadores antes de gerar outra prévia.</p>}
           {/* Sample Rows Details Table */}
           <div className="space-y-3">
             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
@@ -1101,7 +1456,7 @@ export function SmartUpdateClient({
             </button>
             <button
               onClick={handleStartExecution}
-              disabled={isExecuting}
+              disabled={isExecuting || !previewResult.matchedProducts || !previewResult.changedProducts}
               className="bg-emerald-600 hover:bg-emerald-700 text-white font-medium px-6 py-2.5 rounded-xl text-sm flex items-center gap-2 shadow-sm"
             >
               Confirmar e Executar Atualização <ArrowRight size={16} />
@@ -1114,49 +1469,58 @@ export function SmartUpdateClient({
       {step === 7 && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center space-y-6 shadow-sm">
           <div className="mx-auto w-16 h-16 bg-indigo-50 dark:bg-indigo-950 text-indigo-600 rounded-full flex items-center justify-center">
-            <RefreshCw size={32} className="animate-spin" />
+            {isExecuting && !liveTerminal ? <RefreshCw size={32} className="animate-spin" /> : liveProgress?.status === 'completed' ? <CheckCircle2 size={32} /> : <AlertTriangle size={32} />}
           </div>
           <div>
-            <h3 className="text-xl font-bold text-slate-900 dark:text-white">Etapa 7: Executando Atualização por Lotes</h3>
+            <h3 className="text-xl font-bold text-slate-900 dark:text-white">{liveTerminal ? `Etapa 7: Servidor — ${liveProgress?.status === 'completed' ? 'Concluído' : liveProgress?.status === 'failed' ? 'Falhou' : 'Concluído com falhas'}` : executionError ? 'Etapa 7: Execução interrompida ou não confirmada' : 'Etapa 7: Executando Atualização por Lotes'}</h3>
             <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-              Processando registros em lotes seguros. Por favor, aguarde.
+              {liveProgress?.error_message || executionError || executionMessage}
+              {executionError && <span className="block mt-2">Consulte o histórico antes de iniciar outra atualização. Algumas alterações podem ter sido aplicadas.</span>}
+              {jobId && <span className="block mt-2 font-mono text-xs">Job: {jobId} · <a className="underline" href={`/admin/produtos/atualizacao-inteligente/monitor?jobId=${encodeURIComponent(jobId)}`} target="_blank" rel="noopener noreferrer">Abrir acompanhamento</a></span>}
             </p>
           </div>
 
           <div className="max-w-md mx-auto space-y-3">
+            {liveProgress && <p className="text-xs text-slate-500">Status do banco: {liveProgress.status} · Linhas concluídas: {liveProgress.next_row_index}/{liveProgress.expected_rows ?? liveProgress.total_rows}{liveProgress.active_chunk_end != null ? ` · Lote reservado até ${liveProgress.active_chunk_end}` : ''}</p>}
+            {timing && !progressConnectionError && <p className="text-xs text-slate-500">Fila: {formatProductUpdateDuration(timing.queueSeconds)} · Decorrido (inclui pausas): {formatProductUpdateDuration(timing.elapsedSeconds)} · Total: {formatProductUpdateDuration(timing.totalSeconds)}{timing.committedWorkerSeconds !== null && ` · Lotes confirmados: ${formatProductUpdateDuration(timing.committedWorkerSeconds)}`}</p>}
+            {liveProgress && canEstimateProductUpdate(liveProgress, progressObservedAt) && !progressConnectionError && <p className="text-xs text-slate-500">{estimate ? `Ritmo médio decorrido: ${estimate.rowsPerMinute.toLocaleString('pt-BR', { maximumFractionDigits: 1 })} linhas/min · Tempo restante estimado: ${formatEstimatedDuration(estimate.remainingSeconds)}` : 'Calculando ritmo e tempo restante após a conclusão dos primeiros lotes…'}</p>}
+            {progressConnectionError && <p role="status" className="text-xs text-amber-700 dark:text-amber-300">Consulta de progresso indisponível. O processamento pode continuar; os contadores podem estar desatualizados.</p>}
             <div className="flex justify-between text-xs font-bold text-indigo-600 dark:text-indigo-400">
-              <span>Progresso</span>
-              <span>{progressPercent}%</span>
+              <span>Linhas concluídas (por lote)</span>
+              <span>{livePercent}%</span>
             </div>
             <div className="w-full bg-slate-100 dark:bg-slate-800 h-3 rounded-full overflow-hidden">
-              <div className="bg-indigo-600 h-full transition-all duration-300 rounded-full" style={{ width: `${progressPercent}%` }}></div>
+              <div className="bg-indigo-600 h-full transition-all duration-300 rounded-full" style={{ width: `${livePercent}%` }}></div>
             </div>
 
             <div className="grid grid-cols-4 gap-2 text-center pt-2">
               <div className="p-2 bg-slate-50 dark:bg-slate-800 rounded-lg text-xs">
                 <span className="block text-slate-400">Processados</span>
-                <span className="font-bold">{execStats.processed}</span>
+                <span className="font-bold">{liveProgress ? liveProgress.next_row_index : execStats.processed}</span>
               </div>
               <div className="p-2 bg-emerald-50 dark:bg-emerald-950/40 rounded-lg text-xs text-emerald-600">
                 <span className="block">Aplicados</span>
-                <span className="font-bold">{execStats.applied}</span>
+                <span className="font-bold">{liveProgress ? liveProgress.changed_rows : execStats.applied}</span>
               </div>
               <div className="p-2 bg-slate-50 dark:bg-slate-800 rounded-lg text-xs">
-                <span className="block text-slate-400">Sem alteração</span>
-                <span className="font-bold">{execStats.skipped}</span>
+                <span className="block text-slate-400">{liveProgress ? 'Sem alteração (RPC)' : 'Ignorados / sem alteração'}</span>
+                <span className="font-bold">{liveProgress ? liveProgress.unchanged_rows : execStats.skipped}</span>
               </div>
               <div className="p-2 bg-rose-50 dark:bg-rose-950/40 rounded-lg text-xs text-rose-600">
                 <span className="block">Falhas</span>
-                <span className="font-bold">{execStats.failed}</span>
+                <span className="font-bold">{liveProgress ? liveProgress.failed_rows + liveProgress.conflict_rows : execStats.failed}</span>
               </div>
             </div>
           </div>
+          {!isExecuting && executionError && !liveTerminal && (
+            <p className="text-xs text-amber-700 dark:text-amber-300">Verifique o histórico de jobs antes de recarregar a página ou tentar novamente. Nenhuma retomada automática será feita.</p>
+          )}
         </div>
       )}
 
       {/* STEP 8: RESULTADO */}
       {step === 8 && (() => {
-        const hasFailures = execStats.failed > 0;
+        const hasFailures = execStats.failed > 0 || !!executionError || terminalSummary?.status === 'failed' || terminalSummary?.status === 'partially_completed';
         const isPartialCompletion = hasFailures && execStats.applied > 0;
         const isTotalFailure = hasFailures && execStats.applied === 0;
 
@@ -1196,13 +1560,14 @@ export function SmartUpdateClient({
               </p>
             </div>
 
+            {executionError && <div role="alert" className="rounded-xl border border-rose-300 p-3 text-sm text-rose-700 dark:text-rose-300">{executionError}</div>}
             <div className="max-w-md mx-auto grid grid-cols-3 gap-3 text-center">
               <div className="p-4 bg-emerald-50 dark:bg-emerald-950/40 rounded-xl border border-emerald-100 dark:border-emerald-800">
                 <span className="block text-xs font-bold text-emerald-600 uppercase">Aplicados</span>
                 <span className="text-2xl font-extrabold text-emerald-700 dark:text-emerald-300">{execStats.applied}</span>
               </div>
               <div className="p-4 bg-slate-50 dark:bg-slate-800 rounded-xl">
-                <span className="block text-xs font-bold text-slate-400 uppercase">Sem Alteração</span>
+                <span className="block text-xs font-bold text-slate-400 uppercase">{terminalSummary ? 'Sem alteração (RPC)' : 'Ignorados / sem alteração'}</span>
                 <span className="text-2xl font-extrabold text-slate-700 dark:text-slate-300">{execStats.skipped}</span>
               </div>
               <div className="p-4 bg-rose-50 dark:bg-rose-950/40 rounded-xl border border-rose-100 dark:border-rose-800">
@@ -1290,7 +1655,7 @@ export function SmartUpdateClient({
           <div className="flex justify-center gap-4 pt-4">
             <button
               onClick={handleRollback}
-              disabled={isRollingBack}
+              disabled={isRollingBack || execStats.applied === 0}
               className="flex items-center gap-2 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 px-5 py-2.5 rounded-xl text-xs font-bold text-slate-700 dark:text-slate-300 transition-colors"
             >
               {isRollingBack ? <RefreshCw size={14} className="animate-spin" /> : <RotateCcw size={14} />}
@@ -1298,13 +1663,28 @@ export function SmartUpdateClient({
             </button>
 
             <button
+              disabled={isRollingBack || isExecuting}
               onClick={() => {
+                setJobId(null);
+                setLiveProgress(null);
+                setTerminalSummary(null);
+                setProgressObservedAt(null);
+                setProgressConnectionError(false);
+                setPreviewError(null);
+                setProgressPercent(0);
+                setExecStats({ processed: 0, applied: 0, skipped: 0, failed: 0 });
+                setRollbackResult(null);
+                setJobFailures([]);
+                setShowFailureDetails(false);
+                setExecutionMessage('');
+                setExecutionError(null);
                 setStep(1);
                 setMaxUnlockedStep(1);
                 setFile(null);
                 setAnalyzeData(null);
                 setPreviewResult(null);
                 setPreviewSnapshot(null);
+                setMultiMode(false); setMultiMappings({}); setMultiPreview(null); setMultiSnapshot(null);
                 setConfirmationInput('');
               }}
               className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-6 py-2.5 rounded-xl text-xs transition-colors shadow-sm"
@@ -1325,7 +1705,7 @@ export function SmartUpdateClient({
               <p><strong>1. Arquivo:</strong> Selecione a planilha Excel com seus dados.</p>
               <p><strong>2. Identificação:</strong> Escolha a coluna da planilha e o campo equivalente na tabela <code className="font-mono">products</code> (ex: reference_code).</p>
               <p><strong>3. Campos a Atualizar:</strong> Adicione os campos que deseja alterar (preço, ativo, lançamento, etc.).</p>
-              <p><strong>4. Marca:</strong> Selecione uma marca específica por processamento, para filtrar as linhas da planilha e os produtos de destino.</p>
+              <p><strong>4. Marca:</strong> Confira a marca reconhecida na aba inteira. Quando houver várias, selecione uma por processamento; sem coluna reconhecida, informe a marca manualmente.</p>
               <p><strong>5. Usuários:</strong> Escolha todos os usuários ou contas específicas para receber o update.</p>
               <p><strong>6. Preview:</strong> Confira o número exato de produtos e organizações encontrados antes de executar.</p>
               <p><strong>7. Execução &amp; 8. Resultado:</strong> Processamento em lotes seguros com opção de desfazimento (rollback).</p>

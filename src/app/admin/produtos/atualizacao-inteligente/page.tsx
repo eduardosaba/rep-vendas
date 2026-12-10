@@ -1,3 +1,4 @@
+import { multiBrandProductUpdateEnabled } from '@/modules/product-update-engine/application/background-dispatch';
 import { notFound, redirect } from 'next/navigation';
 import { getActiveUserId } from '@/lib/auth-utils';
 import { createClient } from '@/lib/supabase/server';
@@ -30,9 +31,8 @@ export default async function SmartUpdatePage() {
     redirect('/dashboard');
   }
 
-  // Fetch companies, users & brands for scope selector dropdowns
+  // Fetch companies and brands; catalog owners are loaded on demand in step 5.
   const { data: companies } = await supabase.from('companies').select('id, name').order('name');
-  const { data: users } = await supabase.from('profiles').select('id, email, full_name').order('email');
   const { data: brands } = await supabase.from('brands').select('id, name').order('name');
 
   const availableScopes = ['PLATFORM_GLOBAL', 'GLOBAL', 'ORGANIZATION', 'COMPANY'];
@@ -48,11 +48,11 @@ export default async function SmartUpdatePage() {
 
       <SmartUpdateClient
         availableCompanies={companies || []}
-        availableUsers={users || []}
         availableBrands={brands || []}
         availableScopes={availableScopes}
         userRole={role || 'master'}
         currentUserId={userId}
+        multiBrandEnabled={multiBrandProductUpdateEnabled()}
       />
     </div>
   );

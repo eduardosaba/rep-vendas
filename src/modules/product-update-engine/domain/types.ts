@@ -61,6 +61,7 @@ export interface BrandScopeConfig {
   mode: 'all' | 'specific';
   selectedBrandName?: string;
   spreadsheetBrandColumn?: string;
+  spreadsheetBrandValue?: string; // Supplier label, not destination brand
 }
 
 export interface UserScopeConfig {
@@ -106,6 +107,7 @@ export interface AnalyzeSpreadsheetResult {
   selectedSheet: string;
   columns: SpreadsheetColumn[];
   sampleRows: Record<string, any>[];
+  brandSummaries?: { column: string; missingRows: number; brands: { name: string; rows: number }[] }[];
   totalRows: number;
   error?: string;
 }
@@ -181,11 +183,15 @@ export interface BrandBreakdownStats {
 }
 
 export interface PreviewEngineResult {
+  planId?: string;
   fileHash?: string;
   configHash?: string;
   totalRows: number;
   eligibleRows?: number;
+  matchingDiagnostics?: { dbField: string; brand: string; userMode: string; candidates: number; scopedCandidates: number; uniqueLookupKeys: number };
   canonicalBrandName?: string;
+  consolidatedOperations?: number;
+  repeatedIdentifiers?: number;
   matchedRows: number;
   matchedProducts?: number;
   affectedOrganizations?: number;
@@ -216,3 +222,69 @@ export interface JobProcessResult {
   errors: string[];
 }
 
+
+// Persisted V2 job counters, independent of the current browser request.
+export interface OwnedJobProgress {
+  status: string;
+  total_rows: number;
+  expected_rows: number | null;
+  next_row_index: number;
+  active_chunk_end: number | null;
+  changed_rows: number;
+  unchanged_rows: number;
+  failed_rows: number;
+  conflict_rows: number;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at?: string;
+  active_worker_ms?: number | null;
+  observed_at?: number;
+  error_message: string | null;
+  execution_mode?: 'browser' | 'background';
+  worker_revision?: number;
+  worker_last_progress_at?: string | null;
+  worker_attempts?: number;
+  worker_resume_count?: number;
+  worker_paused?: boolean;
+  worker_next_attempt_at?: string | null;
+  worker_last_error?: string | null;
+  worker_controls_enabled?: boolean;
+}
+
+export interface ProductUpdateTerminalSummary {
+  status: 'completed' | 'partially_completed' | 'failed';
+  applied: number;
+  unchanged: number;
+  conflicts: number;
+  failed: number;
+}
+
+
+export interface MultiBrandMemberPreview {
+  brand: string;
+  eligibleRows: number;
+  matchedRows: number;
+  matchedProducts: number;
+  changedProducts: number;
+  changedFields: number;
+  notFoundRows: number;
+  invalidRows: number;
+  consolidatedOperations: number;
+  sampleDetails?: PreviewRowDetail[];
+}
+export interface MultiBrandPreviewResult {
+  importId?: string;
+  fileHash?: string;
+  summary?: import('./multibrand-partition').BrandPartitionSummary;
+  samples?: import('./multibrand-partition').UnassignedBrandRow[];
+  members: MultiBrandMemberPreview[];
+  error?: string;
+}
+export interface MultiBrandImportProgress {
+  id: string;
+  fileName: string;
+  createdAt: string;
+  status: string;
+  summary: import('./multibrand-partition').BrandPartitionSummary;
+  members: Array<MultiBrandMemberPreview & { jobId: string | null; progress: OwnedJobProgress | null }>;
+}

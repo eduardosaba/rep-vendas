@@ -1,15 +1,23 @@
 'use server';
 
 import * as XLSX from 'xlsx';
+import { backgroundProductUpdateEnabled, resumeProductUpdateEnabled, multiBrandProductUpdateEnabled, dispatchProductUpdate, dispatchProductUpdates } from './background-dispatch';
 import { createClient } from '@/lib/supabase/server';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { getActiveUserId } from '@/lib/auth-utils';
+import { partitionMultiBrandRows, normalizeBrandLabel, type BrandMapping } from '../domain/multibrand-partition';
+import { mergeEligibleCatalogOwners, retainEligibleCatalogOwners, type CatalogOwnerCountRow, type EligibleCatalogOwner } from '../domain/eligible-users';
 import { getFieldDefinition } from '../domain/field-registry';
 import { validateLayerScopeCompatibility } from '../domain/layer-scope-matrix';
 import {
   AnalyzeSpreadsheetResult,
   EngineConfiguration,
   NormalizerRule,
+  OwnedJobProgress,
+  MultiBrandMemberPreview,
+  MultiBrandPreviewResult,
+  MultiBrandImportProgress,
+  ProductUpdateTerminalSummary,
   OrganizationPreviewItem,
   PreviewEngineResult,
   PreviewRowDetail,
@@ -200,6 +208,11 @@ function filterSpreadsheetRowsByBrand(
 
   const targetBrandNorm = normalizeProductKey(selectedBrand, { rules: ['trim', 'uppercase'] });
 
+  // Explicit supplier label is separate from the canonical destination brand.
+  const sourceLabel = brandScope.spreadsheetBrandValue;
+  if (sourceLabel !== undefined && (typeof sourceLabel !== 'string' || !sourceLabel.trim() || !brandScope.spreadsheetBrandColumn)) {
+    throw new Error('Identificação de origem inválida.');
+  }
   let brandCol = brandScope.spreadsheetBrandColumn;
   if (!brandCol && identifierMappings) {
     brandCol = identifierMappings.find((m: any) => m.dbField === 'brand')?.spreadsheetColumn;
@@ -211,12 +224,13 @@ function filterSpreadsheetRowsByBrand(
   }
 
   if (!brandCol) return rawData;
+  if (!rawData.some(row => Object.prototype.hasOwnProperty.call(row, brandCol))) throw new Error('Coluna de marca inexistente na aba.');
 
   const filtered = rawData.filter((row) => {
     const val = row[brandCol];
     if (val === null || val === undefined || val === '') return false;
     const rowBrandNorm = normalizeProductKey(val, { rules: ['trim', 'uppercase'] });
-    return rowBrandNorm === targetBrandNorm;
+    return rowBrandNorm === (sourceLabel === undefined ? targetBrandNorm : normalizeProductKey(sourceLabel, { rules: ['trim', 'uppercase'] }));
   });
 
   if (filtered.length === 0) {
@@ -261,85 +275,45 @@ function filterProductsByBrandScope(
     return productBrand === normalizedBrand;
   });
 }
+// Retrieve the complete authorized brand universe, then compare normalized keys.
+// An exact PostgREST IN on raw identifiers cannot implement normalized matching.
 async function fetchProductsByBatches(
   queryClient: any,
   dbField: string,
   searchValues: string[],
   selectColumns: string,
-  userScope?: any,
+  config: EngineConfiguration,
   normalizations: NormalizerRule[] = ['trim', 'uppercase']
 ): Promise<any[]> {
-  const uniqueValues = Array.from(new Set(searchValues.map((v) => String(v ?? '').trim()).filter(Boolean)));
-  if (uniqueValues.length === 0) return [];
-
-  const searchCandidates = new Set<string>();
-  for (const val of uniqueValues) {
-    searchCandidates.add(val);
-    const cleanedQuotes = String(val).replace(/["'«»]/g, '').trim();
-    if (cleanedQuotes) searchCandidates.add(cleanedQuotes);
-
-    if (normalizations.includes('alphanumeric_only')) {
-      const alpha = normalizeProductKey(val, { rules: ['alphanumeric_only'] });
-      if (alpha) searchCandidates.add(alpha);
+  const keys = new Set(searchValues.map(v => applyStringNormalizations(v, normalizations)).filter(Boolean));
+  if (!keys.size) return [];
+  const brand = config.brandScope?.selectedBrandName?.trim();
+  if (!brand || config.brandScope?.mode !== 'specific') throw new Error('Marca específica obrigatória.');
+  // Escape LIKE metacharacters; surrounding wildcards allow stored outer spaces.
+  const pattern = '%' + brand.replace(/[\\%_]/g, ch => '\\' + ch) + '%';
+  const products: any[] = [];
+  let lastId: string | undefined;
+  const PAGE_SIZE = 500;
+  for (;;) {
+    let query = queryClient.from('products').select(selectColumns)
+      .ilike('brand', pattern).order('id', { ascending: true }).limit(PAGE_SIZE);
+    if (lastId) query = query.gt('id', lastId);
+    if (config.userScope?.mode === 'specific') query = query.in('user_id', config.userScope.targetUserIds);
+    if (config.scope?.targetUserIds?.length) query = query.in('user_id', config.scope.targetUserIds);
+    if (config.scope?.targetCompanyIds?.length) query = query.in('company_id', config.scope.targetCompanyIds);
+    if (config.scope?.targetOrganizationIds?.length) query = query.in('organization_id', config.scope.targetOrganizationIds);
+    const { data, error } = await query;
+    if (error) throw new Error(`Erro ao consultar produtos (${dbField}): ${error.message}`);
+    if (!data?.length) break;
+    for (const product of data) {
+      // Same normalization as the spreadsheet; final scope validation remains mandatory.
+      if (keys.has(applyStringNormalizations(product[dbField], normalizations))) products.push(product);
     }
+    const nextId = data[data.length - 1].id;
+    if (!nextId || nextId === lastId) throw new Error('Paginação de produtos sem avanço.');
+    lastId = nextId;
   }
-
-  const candidateArray = Array.from(searchCandidates);
-  const BATCH_SIZE = 50; // Batch de 50 para evitar HTTP GET 414 URI Too Long no PostgREST
-  let allProducts: any[] = [];
-
-  for (let i = 0; i < candidateArray.length; i += BATCH_SIZE) {
-    const chunk = candidateArray.slice(i, i + BATCH_SIZE);
-
-    let offset = 0;
-    const PAGE_SIZE = 1000;
-    let hasMore = true;
-
-    while (hasMore) {
-      let query = queryClient
-        .from('products')
-        .select(selectColumns)
-        .order('id', { ascending: true })
-        .range(offset, offset + PAGE_SIZE - 1)
-        .in(dbField, chunk);
-
-      if (userScope?.mode === 'specific' && Array.isArray(userScope.targetUserIds) && userScope.targetUserIds.length > 0) {
-        query = query.in('user_id', userScope.targetUserIds);
-      }
-
-      const { data, error } = await query;
-      if (error) {
-        console.error('[PRODUCT UPDATE FETCH ERROR]', {
-          dbField,
-          batchSize: chunk.length,
-          firstValues: chunk.slice(0, 5),
-          code: error.code,
-          message: error.message,
-          details: error.details,
-          hint: error.hint,
-        });
-        throw new Error(`Erro ao consultar produtos (${dbField}): ${error.message} [Código ${error.code}]`);
-      }
-
-      if (data && data.length > 0) {
-        allProducts = allProducts.concat(data);
-        if (data.length < PAGE_SIZE) {
-          hasMore = false;
-        } else {
-          offset += PAGE_SIZE;
-        }
-      } else {
-        hasMore = false;
-      }
-    }
-  }
-
-  const productMap = new Map<string, any>();
-  for (const p of allProducts) {
-    if (p.id) productMap.set(p.id, p);
-  }
-
-  return Array.from(productMap.values());
+  return products;
 }
 
 function buildLookupMap(
@@ -353,24 +327,86 @@ function buildLookupMap(
     const rawVal = p[dbField];
     if (rawVal === null || rawVal === undefined || rawVal === '') continue;
 
-    const cleanedVal = String(rawVal).replace(/["'«»]/g, '').trim();
-    const normVal = applyStringNormalizations(cleanedVal, normalizations);
+    const normVal = applyStringNormalizations(rawVal, normalizations);
     if (!normVal) continue;
-
     if (!map.has(normVal)) map.set(normVal, []);
     map.get(normVal)!.push(p);
-
-    // Também indexar pelo valor original com trim para busca direta
-    const rawTrimmed = String(rawVal).trim();
-    if (rawTrimmed && rawTrimmed !== normVal) {
-      if (!map.has(rawTrimmed)) map.set(rawTrimmed, []);
-      if (!map.get(rawTrimmed)!.some((item) => item.id === p.id)) {
-        map.get(rawTrimmed)!.push(p);
-      }
-    }
   }
 
   return map;
+}
+
+// REC-07: index the full eligible sheet, not just the current execution chunk.
+// The row index remains the original 1-based eligible-sheet index used by V2.
+function duplicateIdentifierGroups(
+  rows: Record<string, any>[], config: EngineConfiguration,
+  spreadsheetColumn: string, normalizations: NormalizerRule[]
+): Map<string, number[]> {
+  const groups = new Map<string, number[]>();
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (config.filters?.conditions?.length) {
+      const results = config.filters.conditions.map(c => evaluateFilterCondition(row[c.column], c.operator, c.value));
+      if (!(config.filters.connective === 'OR' ? results.some(Boolean) : results.every(Boolean))) continue;
+    }
+    const key = applyStringNormalizations(row[spreadsheetColumn], normalizations);
+    if (!key) continue;
+    const group = groups.get(key);
+    if (group) group.push(i);
+    else groups.set(key, [i]);
+  }
+  for (const [key, group] of groups) if (group.length < 2) groups.delete(key);
+  return groups;
+}
+
+// Determine a single canonical row per physical product/field. Compare even
+// proposals equal to the current DB value, so A vs B cannot hide as NO_CHANGE.
+function planDuplicateOperations(
+  rows: Record<string, any>[], groups: Map<string, number[]>,
+  lookupMap: Map<string, any[]>, config: EngineConfiguration
+): { firstRows: Map<string, number>; consolidated: number } {
+  const firstRows = new Map<string, number>();
+  let consolidated = 0;
+  for (const [key, indices] of groups) {
+    for (const product of lookupMap.get(key) || []) {
+      for (const act of config.actions) {
+        const def = getFieldDefinition(act.targetLayer, act.targetField);
+        if (!def) continue;
+        const operationKey = `${product.id}:${def.column}`;
+        let firstIndex: number | undefined;
+        let firstValue: any;
+        let firstSource: string | undefined;
+        for (const index of indices) {
+          const source = act.valueSource === 'fixed' ? act.fixedValue :
+            (act.sourceColumn ? rows[index][act.sourceColumn] : undefined);
+          const value = computeStructuredOperation(product[def.column], source, act.operation, def.type);
+          if (value === IGNORE_FIELD) continue;
+          if (value === 'INVALID_VALUE') {
+            throw new Error(`Valor inválido em referência repetida '${key}', linha elegível ${index + 1}, campo ${def.column}.`);
+          }
+          // For state-dependent operations require the same operand as well as
+          // the same result. Prevent a later chunk from applying an increment twice.
+          const stateDependent = !['set', 'clear', 'round'].includes(act.operation);
+          const sourceKey = String(source ?? '').trim();
+          if (firstIndex === undefined) {
+            firstIndex = index;
+            firstValue = value;
+            firstSource = sourceKey;
+            firstRows.set(operationKey, index + 1);
+          } else {
+            // Strict equality of the computed value (including null vs false).
+            // JSON strings with different formatting are conservatively rejected.
+            if (JSON.stringify(firstValue) !== JSON.stringify(value) ||
+                (stateDependent && firstSource !== sourceKey)) {
+              throw new Error(`Conflito na referência '${key}', campo ${def.column}, linhas elegíveis ${firstIndex + 1} e ${index + 1}. Use SKU/EAN ou corrija os valores da planilha.`);
+            }
+            consolidated++;
+          }
+        }
+      }
+    }
+  }
+  return { firstRows, consolidated };
 }
 
 async function resolveCanonicalBrandName(supabase: any, brandId?: string): Promise<string> {
@@ -422,6 +458,37 @@ export async function getBrandUsersAction(brandId?: string): Promise<Array<{ id:
   } catch (err: any) {
     console.error('Erro em getBrandUsersAction:', err);
     return [];
+  }
+}
+
+// REC-16: query the real destination catalog universe; never trust a list of
+// profiles supplied by the browser. Keep the canonical brand normalization
+// identical to filterProductsByBrandScope and keep global semantics unchanged.
+async function loadEligibleCatalogOwners(userId: string, requestedBrands: string[], scope?: EngineConfiguration['scope']): Promise<EligibleCatalogOwner[]> {
+  if (!Array.isArray(requestedBrands) || requestedBrands.length === 0 || requestedBrands.length > 50 || requestedBrands.some(b => typeof b !== 'string' || !b.trim() || b.trim().length > 128)) throw new Error('Selecione marcas de destino válidas.');
+  const normalize = (b: string) => normalizeProductKey(b, {rules: ['trim', 'uppercase']});
+  const brands = [...new Map(requestedBrands.map(b => [normalize(b), b.trim()])).values()];
+  const {data, error} = await createAdminClient().rpc('product_update_eligible_users', {
+    p_owner_id:userId, p_brands:brands, p_user_ids:scope?.targetUserIds || null,
+    p_company_ids:scope?.targetCompanyIds || null, p_organization_ids:scope?.targetOrganizationIds || null,
+  });
+  if (error || !Array.isArray(data)) throw new Error(error?.message || 'Não foi possível consultar os catálogos elegíveis.');
+  return mergeEligibleCatalogOwners(data as CatalogOwnerCountRow[], brands, normalize);
+}
+
+export async function getEligibleProductUpdateUsersAction(brands: string[]): Promise<{ owners: EligibleCatalogOwner[]; error?: string }> {
+  try {
+    const {userId} = await requireProductUpdateMaster();
+    return {owners:await loadEligibleCatalogOwners(userId, brands)};
+  } catch (err) { return {owners:[],error:err instanceof Error ? err.message : 'Não foi possível consultar os catálogos.'}; }
+}
+
+async function assertEligibleSelectedOwners(userId: string, config: EngineConfiguration, brands: string[]) {
+  if (config.userScope?.mode !== 'specific') return;
+  const ids = config.userScope.targetUserIds || [];
+  const owners = await loadEligibleCatalogOwners(userId, brands, config.scope);
+  if (retainEligibleCatalogOwners(ids, owners).length !== new Set(ids).size || !ids.length) {
+    throw new Error('Um ou mais usuários não possuem as marcas selecionadas dentro do escopo atual. Volte à etapa 5 e atualize a seleção.');
   }
 }
 
@@ -485,6 +552,41 @@ function applyScopeToQuery(query: any, scope: EngineConfiguration['scope'], defa
   return query;
 }
 
+// Read-only inference using the chosen identifier, never the filename or sheet name.
+export async function detectDestinationBrandsAction(formData: FormData, identifierColumn: string, dbField: string, sourceColumn?: string, sourceValue?: string): Promise<{ brands: string[]; error?: string }> {
+  try {
+    await requireProductUpdateMaster();
+    if (!['reference_code', 'reference_id', 'sku', 'barcode'].includes(dbField)) throw new Error('Identificador inválido.');
+    const file = formData.get('file') as File | null;
+    if (!file) throw new Error('Arquivo ausente.');
+    const workbook = XLSX.read(new Uint8Array(await file.arrayBuffer()), { type: 'array', dense: true });
+    const sheet = String(formData.get('sheetName') || workbook.SheetNames[0]);
+    if (!workbook.SheetNames.includes(sheet)) throw new Error('Aba inválida.');
+    const rows = XLSX.utils.sheet_to_json<Record<string, any>>(workbook.Sheets[sheet], { defval: '', raw: false });
+    const eligible = sourceColumn && sourceValue ? rows.filter(row => String(row[sourceColumn] ?? '').trim().toUpperCase() === sourceValue.trim().toUpperCase()) : rows;
+    const values = [...new Set(eligible.map(row => String(row[identifierColumn] ?? '').trim()).filter(Boolean))];
+    const client = createAdminClient();
+    const brands = new Set<string>();
+    for (let i = 0; i < values.length; i += 50) {
+      let lastId: string | undefined;
+      for (;;) {
+        let query = client.from('products').select('id,brand').in(dbField, values.slice(i, i + 50)).order('id').limit(500);
+        if (lastId) query = query.gt('id', lastId);
+        const { data, error } = await query;
+        if (error) throw new Error(error.message);
+        if (!data?.length) break;
+        for (const row of data) if (row.brand?.trim()) brands.add(row.brand.trim().toUpperCase());
+        const nextId = data[data.length - 1].id;
+        if (!nextId || nextId === lastId) throw new Error('Paginação sem avanço.');
+        lastId = nextId;
+      }
+    }
+    return { brands: [...brands].sort() };
+  } catch (err: any) {
+    return { brands: [], error: err.message || 'Falha ao identificar marcas.' };
+  }
+}
+
 export async function analyzeSpreadsheetAction(formData: FormData): Promise<AnalyzeSpreadsheetResult> {
   try {
     await requireProductUpdateAccess();
@@ -500,14 +602,15 @@ export async function analyzeSpreadsheetAction(formData: FormData): Promise<Anal
       cellFormula: false,
       cellHTML: false,
       cellStyles: false,
-      sheetRows: 200, // Read only first 200 rows for high-speed analysis and header inspection
     });
 
     if (!workbook.SheetNames || workbook.SheetNames.length === 0) {
       return { fileName: file.name, fileHash, sheets: [], selectedSheet: '', columns: [], sampleRows: [], totalRows: 0, error: 'O arquivo Excel não contém abas válidas.' };
     }
 
-    const selectedSheet = workbook.SheetNames[0];
+    const requestedSheet = formData.get('sheetName');
+    const selectedSheet = typeof requestedSheet === 'string' && requestedSheet ? requestedSheet : workbook.SheetNames[0];
+    if (!workbook.SheetNames.includes(selectedSheet)) throw new Error('Aba inválida.');
     const worksheet = workbook.Sheets[selectedSheet];
     const rawData: Record<string, any>[] = XLSX.utils.sheet_to_json(worksheet, { defval: '', raw: false });
 
@@ -515,20 +618,19 @@ export async function analyzeSpreadsheetAction(formData: FormData): Promise<Anal
       return { fileName: file.name, fileHash, sheets: workbook.SheetNames, selectedSheet, columns: [], sampleRows: [], totalRows: 0, error: 'A aba selecionada está vazia.' };
     }
 
-    // Determine actual total row count from worksheet range if available
-    let totalRows = rawData.length;
-    if (worksheet && worksheet['!ref']) {
-      try {
-        const decoded = XLSX.utils.decode_range(worksheet['!ref']);
-        if (decoded && typeof decoded.e?.r === 'number') {
-          totalRows = Math.max(rawData.length, decoded.e.r);
-        }
-      } catch (e) {
-        // fallback to rawData.length
-      }
-    }
-
+    const totalRows = rawData.length;
     const headerKeys = Object.keys(rawData[0]);
+    const brandColumns = headerKeys.filter(key => /^(marca|brand|fabricante|marca do produto)$/i.test(key.trim()));
+    const brandSummaries = brandColumns.map(column => {
+      const counts = new Map<string, number>();
+      let missingRows = 0;
+      for (const row of rawData) {
+        const name = String(row[column] ?? '').trim().toUpperCase();
+        if (!name) { missingRows++; continue; }
+        counts.set(name, (counts.get(name) || 0) + 1);
+      }
+      return { column, missingRows, brands: Array.from(counts, ([name, rows]) => ({ name, rows })).sort((a,b) => a.name.localeCompare(b.name)) };
+    });
     const columns: SpreadsheetColumn[] = headerKeys.map((key) => {
       const samples = rawData.slice(0, 5).map((row) => {
         const val = row[key];
@@ -563,6 +665,7 @@ export async function analyzeSpreadsheetAction(formData: FormData): Promise<Anal
       selectedSheet,
       columns,
       sampleRows: plainSampleRows,
+      brandSummaries,
       totalRows,
     };
   } catch (err: any) {
@@ -571,13 +674,26 @@ export async function analyzeSpreadsheetAction(formData: FormData): Promise<Anal
   }
 }
 
+interface PreparedBrandPreview {
+  fileHash: string;
+  sheetName: string;
+  rawData: Record<string, any>[];
+  eligibleRows: Record<string, any>[];
+  products: any[];
+  importId?: string;
+  persistPlan: boolean;
+}
 export async function previewEngineAction(formData: FormData, configJsonStr: string): Promise<PreviewEngineResult> {
+  return previewEngineInternal(formData, configJsonStr);
+}
+async function previewEngineInternal(formData: FormData, configJsonStr: string, prepared?: PreparedBrandPreview): Promise<PreviewEngineResult> {
   try {
-    const { supabase, profile, isMaster } = await requireProductUpdateAccess();
+    const { userId, supabase, profile, isMaster } = await requireProductUpdateAccess();
     const config: EngineConfiguration = JSON.parse(configJsonStr);
 
     validateCompanyAdminScope(profile, config.scope);
     validateSecureGlobalConfiguration(config);
+    if (!prepared) await assertEligibleSelectedOwners(userId, config, [config.brandScope!.selectedBrandName!]);
 
     const isGlobalScope = ['PLATFORM_GLOBAL', 'GLOBAL'].includes(config.scope?.type || 'GLOBAL');
     const queryClient = isMaster && isGlobalScope ? createAdminClient() : supabase;
@@ -594,35 +710,26 @@ export async function previewEngineAction(formData: FormData, configJsonStr: str
     const file = formData.get('file') as File | null;
     if (!file) return { totalRows: 0, matchedRows: 0, changedRows: 0, skippedRows: 0, notFoundRows: 0, criticalConfirmationRequired: false, sampleDetails: [], error: 'Arquivo ausente.' };
 
-    const arrayBuffer = await file.arrayBuffer();
-    const fileHash = await calculateFileHash(arrayBuffer);
     const configHash = computeConfigHash(config);
-
-    const workbook = XLSX.read(new Uint8Array(arrayBuffer), {
-      type: 'array',
-      dense: true,
-      cellFormula: false,
-      cellHTML: false,
-      cellStyles: false,
-      cellDates: true,
-    });
-    const worksheet = workbook.Sheets[config.sheetName || workbook.SheetNames[0]];
-    const rawData: Record<string, any>[] = XLSX.utils.sheet_to_json(worksheet, { defval: '', raw: false });
-
-    const eligibleRawData = filterSpreadsheetRowsByBrand(rawData, config.brandScope, (config.identifier as any).mappings);
+    let fileHash: string;
+    let resolvedSheetName: string;
+    let rawData: Record<string, any>[];
+    if (prepared) {
+      fileHash = prepared.fileHash; resolvedSheetName = prepared.sheetName; rawData = prepared.rawData;
+    } else {
+      const arrayBuffer = await file.arrayBuffer();
+      fileHash = await calculateFileHash(arrayBuffer);
+      const workbook = XLSX.read(new Uint8Array(arrayBuffer), { type: 'array', dense: true,
+        cellFormula: false, cellHTML: false, cellStyles: false, cellDates: true });
+      resolvedSheetName = config.sheetName || workbook.SheetNames[0];
+      if (!workbook.SheetNames.includes(resolvedSheetName)) throw new Error('Aba inválida.');
+      rawData = XLSX.utils.sheet_to_json(workbook.Sheets[resolvedSheetName], { defval: '', raw: false });
+    }
+    const eligibleRawData = prepared ? prepared.eligibleRows : filterSpreadsheetRowsByBrand(rawData, config.brandScope, (config.identifier as any).mappings);
     const eligibleRows = eligibleRawData.length;
-
     const selectColumns = getDynamicProductSelectColumns(config.actions);
-
-    const rawSearchValues = eligibleRawData.map((row) => row[spreadsheetColumn]);
-    const productsList = await fetchProductsByBatches(
-      queryClient,
-      dbField,
-      rawSearchValues,
-      selectColumns,
-      config.userScope,
-      normalizations
-    );
+    const rawSearchValues = eligibleRawData.map(row => row[spreadsheetColumn]);
+    const productsList = prepared ? prepared.products : await fetchProductsByBatches(queryClient, dbField, rawSearchValues, selectColumns, config, normalizations);
 
     const scopedProducts = filterProductsBySecureScope(productsList, config);
 
@@ -632,11 +739,15 @@ export async function previewEngineAction(formData: FormData, configJsonStr: str
       normalizations
     );
 
+    const duplicateGroups = duplicateIdentifierGroups(eligibleRawData, config, spreadsheetColumn, normalizations);
+    const duplicatePlan = planDuplicateOperations(eligibleRawData, duplicateGroups, lookupMap, config);
+    const persistPlan = process.env.PRODUCT_UPDATE_PERSISTED_PLAN === "true" && prepared?.persistPlan !== false;
+    const planned: Record<string, any>[] = [];
+    const matchedProductIds = new Set<string>();
+    const changedProductIds = new Set<string>();
+
     let matchedSpreadsheetRows = 0;
-    let totalMatchedProducts = 0;
     let changedSpreadsheetRows = 0;
-    let totalChangedProducts = 0;
-    let totalNoChangeProducts = 0;
     let totalFieldsChangedCount = 0;
     let skippedFilterCount = 0;
     let notFoundCount = 0;
@@ -768,7 +879,7 @@ export async function previewEngineAction(formData: FormData, configJsonStr: str
       }
 
       matchedSpreadsheetRows++;
-      totalMatchedProducts += matchedProds.length;
+      for (const prod of matchedProds) matchedProductIds.add(prod.id);
 
       const affectedUsersCount = new Set(matchedProds.map((p) => p.user_id).filter(Boolean)).size;
       const orgProdsMap = new Map<string, any[]>();
@@ -793,6 +904,8 @@ export async function previewEngineAction(formData: FormData, configJsonStr: str
           const fieldDef = getFieldDefinition(act.targetLayer, act.targetField);
           if (!fieldDef) continue;
 
+          const canonicalRow = duplicatePlan.firstRows.get(`${prod.id}:${fieldDef.column}`);
+          if (canonicalRow !== undefined && canonicalRow !== idx + 1) continue;
           const currentDbVal = prod[fieldDef.column as keyof typeof prod];
           const valFromSpreadsheet = act.valueSource === 'fixed'
             ? act.fixedValue
@@ -803,6 +916,15 @@ export async function previewEngineAction(formData: FormData, configJsonStr: str
             continue;
           }
 
+          if (persistPlan) {
+            if (planned.length >= 250000) throw new Error('Plano excede 250 mil operações; divida a importação.');
+            planned.push({ row_number: idx + 1, product_id: prod.id,
+              company_id: prod.company_id ?? null, organization_id: prod.organization_id ?? null,
+              user_id: prod.user_id ?? null, brand_snapshot: prod.brand ?? null,
+              target_layer: act.targetLayer, target_table: fieldDef.table, target_record_id: prod.id,
+              target_field: fieldDef.column, old_value: currentDbVal ?? null, new_value: newVal ?? null,
+              action_type: act.operation });
+          }
           prodHasChange = true;
           totalFieldsChangedCount++;
           changedFieldsSummary[act.targetField] = (changedFieldsSummary[act.targetField] || 0) + 1;
@@ -821,10 +943,9 @@ export async function previewEngineAction(formData: FormData, configJsonStr: str
 
         if (prodHasChange) {
           lineChangedCount++;
-          totalChangedProducts++;
+          changedProductIds.add(prod.id);
         } else {
           lineNoChangeCount++;
-          totalNoChangeProducts++;
         }
 
         if (orgBreakdown.length < 20) {
@@ -883,7 +1004,7 @@ export async function previewEngineAction(formData: FormData, configJsonStr: str
             ? `${matchedProds.length} produto(s) em ${orgProdsMap.size} organização(ões).`
             : rowStatus === 'PARTIAL_CHANGE'
               ? `${lineChangedCount} a alterar, ${lineNoChangeCount} sem alteração.`
-              : 'Produtos localizados já estão atualizados.',
+              : duplicateGroups.has(normVal) ? 'Sem alteração adicional (operações repetidas consolidadas ou valores já atualizados).' : 'Produtos localizados já estão atualizados.',
       };
 
       if (proposedList.length > 0) {
@@ -908,19 +1029,28 @@ export async function previewEngineAction(formData: FormData, configJsonStr: str
       ...unmatchedSampleDetails.slice(0, Math.max(0, 50 - changedSampleDetails.length - noChangeSampleDetails.length)),
     ];
 
-    return {
+    const result: PreviewEngineResult = {
       fileHash,
       configHash,
       totalRows: rawData.length,
       eligibleRows,
+      matchingDiagnostics: {
+        dbField, brand: config.brandScope!.selectedBrandName!,
+        userMode: config.userScope?.mode || 'all',
+        candidates: productsList.length,
+        scopedCandidates: scopedProducts.length,
+        uniqueLookupKeys: lookupMap.size,
+      },
       matchedRows: matchedSpreadsheetRows,
-      matchedProducts: totalMatchedProducts,
+      matchedProducts: matchedProductIds.size,
       affectedOrganizations: affectedOrgsSet.size,
       changedRows: changedSpreadsheetRows,
-      changedProducts: totalChangedProducts,
+      changedProducts: changedProductIds.size,
       changedFields: totalFieldsChangedCount,
       changedFieldsSummary,
-      noChangeProducts: totalNoChangeProducts,
+      noChangeProducts: matchedProductIds.size - changedProductIds.size,
+      consolidatedOperations: duplicatePlan.consolidated,
+      repeatedIdentifiers: duplicateGroups.size,
       skippedRows: skippedFilterCount,
       notFoundRows: notFoundCount,
       invalidRows: invalidCount,
@@ -928,6 +1058,38 @@ export async function previewEngineAction(formData: FormData, configJsonStr: str
       criticalReason: criticalFlag ? 'Esta operação altera mais de 30% das linhas da planilha.' : undefined,
       sampleDetails: JSON.parse(JSON.stringify(sampleDetails)),
     };
+    if (persistPlan && planned.length) {
+      const admin = createAdminClient();
+      const { data: plan, error } = await admin.from('product_update_plans').insert({
+        owner_id: userId, file_name: file.name, sheet_name: resolvedSheetName,
+        ...(prepared?.importId ? { import_id: prepared.importId } : {}),
+        file_hash: fileHash, config_hash: configHash, configuration: config,
+        total_rows: rawData.length, eligible_rows: eligibleRows, operation_count: planned.length,
+        metrics: { matchedRows: result.matchedRows, matchedProducts: result.matchedProducts,
+          changedRows: result.changedRows, changedProducts: result.changedProducts,
+          changedFields: result.changedFields, affectedOrganizations: result.affectedOrganizations,
+          notFoundRows: result.notFoundRows, invalidRows: result.invalidRows,
+          criticalConfirmationRequired: result.criticalConfirmationRequired },
+      }).select('id').single();
+      if (error || !plan) throw new Error(error?.message || 'Falha ao criar plano.');
+      try {
+        for (let offset = 0; offset < planned.length; offset += 200) {
+          const batch = planned.slice(offset, offset + 200).map(item => ({
+            plan_id: plan.id, row_number: item.row_number, product_id: item.product_id,
+            target_field: item.target_field, payload: item,
+          }));
+          const { error: insertError } = await admin.from('product_update_plan_items').insert(batch);
+          if (insertError) throw new Error(insertError.message);
+        }
+        const { error: sealError } = await admin.rpc('seal_product_update_plan', { p_plan_id: plan.id });
+        if (sealError) throw new Error(sealError.message);
+        result.planId = plan.id;
+      } catch (error) {
+        await admin.from('product_update_plans').delete().eq('id', plan.id).eq('status', 'building');
+        throw error;
+      }
+    }
+    return result;
   } catch (err: any) {
     console.error('Erro em previewEngineAction:', err);
     return { totalRows: 0, matchedRows: 0, changedRows: 0, skippedRows: 0, notFoundRows: 0, criticalConfirmationRequired: false, sampleDetails: [], error: err.message || 'Erro ao gerar a prévia.' };
@@ -940,8 +1102,10 @@ export async function createJobAction(
   totalRows: number,
   configJsonStr: string,
   fileHash?: string,
-  metrics?: Record<string, any>
-): Promise<{ jobId?: string; error?: string }> {
+  metrics?: Record<string, any>,
+  planId?: string,
+  confirmation?: string
+): Promise<{ jobId?: string; error?: string; background?: boolean; dispatchWarning?: string }> {
   try {
     const { userId, profile } = await requireProductUpdateAccess();
     const config: EngineConfiguration = JSON.parse(configJsonStr);
@@ -959,6 +1123,29 @@ export async function createJobAction(
     if (!fileHash || !/^[0-9a-f]{64}$/.test(fileHash)) {
       return { error: 'Hash SHA-256 da planilha obrigatório.' };
     }
+    if (planId && process.env.PRODUCT_UPDATE_PERSISTED_PLAN !== 'true') throw new Error('Planejamento persistente desativado.');
+    if (backgroundProductUpdateEnabled()) {
+      if (!planId) throw new Error('Gere uma nova prévia para iniciar o worker.');
+      const { data, error } = await createAdminClient().rpc('claim_product_update_background_plan', {
+        p_plan_id: planId, p_owner_id: userId, p_file_hash: fileHash, p_config_hash: configHash, p_confirmation: confirmation || '',
+      });
+      if (error || !data?.jobId) throw new Error(error?.message || 'Não foi possível aprovar o job.');
+      let dispatchWarning: string | undefined;
+      if (['pending', 'processing'].includes(data.status)) {
+        try { await dispatchProductUpdate(data.jobId, data.revision); }
+        catch { dispatchWarning = 'Job autorizado e salvo, mas o envio ao worker não foi confirmado. Consulte o monitor; não crie outro job.'; }
+      }
+      return { jobId: data.jobId, background: true, dispatchWarning };
+    }
+    if (planId || process.env.PRODUCT_UPDATE_PERSISTED_PLAN === 'true') {
+      if (!planId) throw new Error('Gere uma nova prévia para criar o plano persistente.');
+      const { data, error } = await createAdminClient().rpc('claim_product_update_plan', {
+        p_plan_id: planId, p_owner_id: userId, p_file_hash: fileHash, p_config_hash: configHash,
+      });
+      if (error || !data) throw new Error(error?.message || 'Plano não aprovado.');
+      return { jobId: data as string };
+    }
+    await assertEligibleSelectedOwners(userId, config, [config.brandScope!.selectedBrandName!]);
     const { data: job, error: jobErr } = await createAdminClient()
       .from('product_update_jobs')
       .insert({
@@ -981,13 +1168,22 @@ export async function createJobAction(
   }
 }
 
+function terminalSummaryFromRpc(data: any): ProductUpdateTerminalSummary | undefined {
+  if (!data || !['completed', 'partially_completed', 'failed'].includes(data.status)) return undefined;
+  for (const key of ['applied', 'unchanged', 'conflicts', 'failed']) {
+    if (!Number.isSafeInteger(data[key]) || data[key] < 0) return undefined;
+  }
+  return { status: data.status, applied: data.applied, unchanged: data.unchanged,
+    conflicts: data.conflicts, failed: data.failed };
+}
+
 export async function processBatchChunkAction(
   jobId: string,
   chunkRowIndex: number,
   chunkSize: number,
   formData: FormData
-): Promise<{ processed: number; applied: number; skipped: number; failed: number; isCompleted: boolean; error?: string }> {
-  let finalizeOnError: ((message: string) => Promise<void>) | undefined;
+): Promise<{ processed: number; applied: number; skipped: number; failed: number; isCompleted: boolean; terminal?: ProductUpdateTerminalSummary; error?: string }> {
+  let finalizeOnError: ((message: string) => Promise<ProductUpdateTerminalSummary | undefined>) | undefined;
   let appliedInChunk = 0;
   let skippedInChunk = 0;
   let failedInChunk = 0;
@@ -1015,12 +1211,66 @@ export async function processBatchChunkAction(
       return { processed: 0, applied: 0, skipped: 0, failed: 0, isCompleted: false, error: 'Job não está disponível para processamento.' };
     }
 
+    if (job.execution_mode === 'background') throw new Error('Job reservado ao worker. Consulte o monitor.');
     const config: EngineConfiguration = job.configuration as any;
     validateCompanyAdminScope(profile, config.scope);
     validateSecureGlobalConfiguration(config);
 
     const isGlobalScope = ['PLATFORM_GLOBAL', 'GLOBAL'].includes(config.scope?.type || 'GLOBAL');
     const queryClient = isMaster && isGlobalScope ? createAdminClient() : supabase;
+
+    // Legacy jobs must not query a table that may not be deployed yet.
+    let persistedPlan: any = null;
+    if (job.configuration?.persistedPlanId) {
+      const { data, error } = await queryClient.from('product_update_plans')
+        .select('id,owner_id,eligible_rows,status,file_hash,config_hash').eq('job_id', jobId).maybeSingle();
+      if (error || !data) throw new Error(error?.message || 'Plano persistente indisponível.');
+      persistedPlan = data;
+    }
+    if (persistedPlan) {
+      if (persistedPlan.owner_id !== userId || persistedPlan.status !== 'claimed' ||
+          persistedPlan.file_hash !== job.file_hash || persistedPlan.id !== job.configuration?.persistedPlanId) {
+        throw new Error('Plano fora do escopo do job.');
+      }
+      const chunkEnd = Math.min(chunkRowIndex + chunkSize, persistedPlan.eligible_rows);
+      if (chunkEnd <= chunkRowIndex) throw new Error('Lote fora do plano.');
+      const { error: reservationError } = await supabase.rpc('begin_product_update_chunk_v2', {
+        p_job_id: jobId, p_start: chunkRowIndex, p_end: chunkEnd, p_total: persistedPlan.eligible_rows,
+      });
+      if (reservationError) throw new Error(reservationError.message);
+      finalizeOnError = async message => {
+        const { data, error } = await supabase.rpc('finalize_product_update_job_v2', { p_job_id: jobId, p_error: message });
+        if (error) throw new Error(error.message);
+        return terminalSummaryFromRpc(data);
+      };
+      let lastId = 0;
+      for (;;) {
+        const { data: items, error } = await queryClient.from('product_update_plan_items')
+          .select('id,payload').eq('plan_id', persistedPlan.id).gt('row_number', chunkRowIndex)
+          .lte('row_number', chunkEnd).gt('id', lastId).order('id').limit(200);
+        if (error) throw new Error(error.message);
+        if (!items?.length) break;
+        const audit = items.map((item: any) => ({ ...item.payload, job_id: jobId, security_version: 2,
+          operation_key: `${jobId}:${item.payload.product_id}:${item.payload.target_field}`, status: 'pending' }));
+        const { data: inserted, error: insertError } = await queryClient.from('product_update_job_items').insert(audit).select('id');
+        if (insertError || inserted?.length !== audit.length) throw new Error(insertError?.message || 'Auditoria incompleta.');
+        const { data: applied, error: applyError } = await supabase.rpc('apply_product_update_batch', {
+          p_job_id: jobId, p_rows: inserted.map((item: any) => ({ job_item_id: item.id })),
+        });
+        if (applyError) throw new Error(applyError.message);
+        appliedInChunk += applied?.applied || 0;
+        skippedInChunk += applied?.unchanged || 0;
+        failedInChunk += (applied?.conflicts || 0) + (applied?.failed || 0);
+        lastId = items[items.length - 1].id;
+      }
+      const { data: completion, error: completionError } = await supabase.rpc('complete_product_update_chunk_v2', {
+        p_job_id: jobId, p_start: chunkRowIndex, p_end: chunkEnd,
+      });
+      if (completionError) throw new Error(completionError.message);
+      finalizeOnError = undefined;
+      return { processed: chunkEnd - chunkRowIndex, applied: appliedInChunk, skipped: skippedInChunk,
+        failed: failedInChunk, isCompleted: completion?.is_completed === true, terminal: terminalSummaryFromRpc(completion) };
+    }
 
     const file = formData.get('file') as File | null;
     if (!file) {
@@ -1042,10 +1292,11 @@ export async function processBatchChunkAction(
     }
 
     const finalize = async (message: string | null = null) => {
-      const { error } = await supabase.rpc('finalize_product_update_job_v2', {
+      const { data, error } = await supabase.rpc('finalize_product_update_job_v2', {
         p_job_id: jobId, p_error: message,
       });
       if (error) throw new Error(`Falha na consolidação do job: ${error.message}`);
+      return terminalSummaryFromRpc(data);
     };
 
     const workbook = XLSX.read(new Uint8Array(arrayBuffer), {
@@ -1068,18 +1319,23 @@ export async function processBatchChunkAction(
       p_job_id: jobId, p_start: chunkRowIndex, p_end: chunkEnd, p_total: eligibleRawData.length,
     });
     if (reservationError) throw new Error(reservationError.message);
-    finalizeOnError = async (message) => { await finalize(message); };
+    finalizeOnError = finalize;
 
     const { spreadsheetColumn, dbField, normalizations } = extractIdentifierConfig(config.identifier);
     const selectColumns = getDynamicProductSelectColumns(config.actions);
 
+    const duplicateGroups = duplicateIdentifierGroups(eligibleRawData, config, spreadsheetColumn, normalizations);
     const rawSearchValues = chunkData.map((row) => row[spreadsheetColumn]);
+    // Validate duplicates anywhere in the file before the first product write.
+    if (chunkRowIndex === 0) {
+      for (const indices of duplicateGroups.values()) rawSearchValues.push(eligibleRawData[indices[0]][spreadsheetColumn]);
+    }
     const productsList = await fetchProductsByBatches(
       queryClient,
       dbField,
       rawSearchValues,
       selectColumns,
-      config.userScope,
+      config,
       normalizations
     );
 
@@ -1091,9 +1347,12 @@ export async function processBatchChunkAction(
       normalizations
     );
 
+    const duplicatePlan = planDuplicateOperations(eligibleRawData, duplicateGroups, lookupMap, config);
     let skippedRows = 0;
     let noChangeCount = 0;
-    const rpcRows: any[] = [];
+    const auditRows: Record<string, any>[] = [];
+    const operationKeys = new Set<string>();
+    const rpcRows: { job_item_id: string }[] = [];
 
     for (let idx = 0; idx < chunkData.length; idx++) {
       const row = chunkData[idx];
@@ -1135,6 +1394,8 @@ export async function processBatchChunkAction(
           const fieldDef = getFieldDefinition(act.targetLayer, act.targetField);
           if (!fieldDef) continue;
 
+          const canonicalRow = duplicatePlan.firstRows.get(`${matchedProd.id}:${fieldDef.column}`);
+          if (canonicalRow !== undefined && canonicalRow !== actualRowIndex) continue;
           const currentDbVal = matchedProd[fieldDef.column as keyof typeof matchedProd];
           const valFromSpreadsheet = act.valueSource === 'fixed'
             ? act.fixedValue
@@ -1147,44 +1408,42 @@ export async function processBatchChunkAction(
           }
 
           const operationKey = `${jobId}:${matchedProd.id}:${fieldDef.column}`;
-          let { data: jobItem, error: itemErr } = await queryClient
-            .from('product_update_job_items')
-            .insert({
-              job_id: jobId,
-              row_number: actualRowIndex,
-              product_id: matchedProd.id,
-              security_version: 2,
-              operation_key: operationKey,
-              company_id: matchedProd.company_id ?? null,
-              organization_id: matchedProd.organization_id ?? null,
-              brand_snapshot: matchedProd.brand ?? null,
-              user_id: matchedProd.user_id ?? null,
-              target_layer: act.targetLayer,
-              target_table: fieldDef.table,
-              target_record_id: matchedProd.id,
-              target_field: fieldDef.column,
-              old_value: currentDbVal as any,
-              new_value: newVal as any,
-              action_type: act.operation,
-              status: 'pending',
-            })
-            .select('id, status, row_number')
-            .single();
-
-          if (itemErr?.code === '23505') {
-            const existing = await queryClient.from('product_update_job_items')
-              .select('id, status, row_number').eq('operation_key', operationKey).single();
-            jobItem = existing.data;
-            itemErr = existing.error;
-          }
-          if (itemErr || !jobItem) throw new Error(itemErr?.message || 'Falha ao registrar item de auditoria.');
-          if (jobItem.row_number !== actualRowIndex) {
-            throw new Error('Produto/campo repetido em linhas diferentes da planilha.');
-          }
-          if (jobItem.status !== 'pending') { skippedRows++; continue; }
-          if (!rpcRows.some(r => r.job_item_id === jobItem!.id)) rpcRows.push({ job_item_id: jobItem.id });
+          if (operationKeys.has(operationKey)) throw new Error('Operação duplicada inesperada na preparação do lote.');
+          operationKeys.add(operationKey);
+          auditRows.push({
+            job_id: jobId,
+            row_number: actualRowIndex,
+            product_id: matchedProd.id,
+            security_version: 2,
+            operation_key: operationKey,
+            company_id: matchedProd.company_id ?? null,
+            organization_id: matchedProd.organization_id ?? null,
+            brand_snapshot: matchedProd.brand ?? null,
+            user_id: matchedProd.user_id ?? null,
+            target_layer: act.targetLayer,
+            target_table: fieldDef.table,
+            target_record_id: matchedProd.id,
+            target_field: fieldDef.column,
+            old_value: currentDbVal as any,
+            new_value: newVal as any,
+            action_type: act.operation,
+            status: 'pending',
+          });
         }
       }
+    }
+
+    // Keep one immutable audit item per product/field; do not bypass the V2
+    // unique index or insertion trigger. A uniqueness error remains fatal.
+    const AUDIT_BATCH_SIZE = 200;
+    for (let offset = 0; offset < auditRows.length; offset += AUDIT_BATCH_SIZE) {
+      const batch = auditRows.slice(offset, offset + AUDIT_BATCH_SIZE);
+      const { data: inserted, error: insertError } = await queryClient
+        .from('product_update_job_items').insert(batch).select('id');
+      if (insertError || !inserted || inserted.length !== batch.length) {
+        throw new Error(insertError?.message || 'Auditoria incompleta; nenhuma nova RPC será iniciada neste lote.');
+      }
+      for (const item of inserted) rpcRows.push({ job_item_id: item.id });
     }
 
     const RPC_BATCH_SIZE = 200;
@@ -1204,15 +1463,18 @@ export async function processBatchChunkAction(
     });
     if (completionError) throw new Error(completionError.message);
     finalizeOnError = undefined;
-    return { processed: chunkData.length, applied: appliedInChunk, skipped: skippedInChunk, failed: failedInChunk, isCompleted: completion?.is_completed === true };
+    return { processed: chunkData.length, applied: appliedInChunk, skipped: skippedInChunk, failed: failedInChunk,
+      isCompleted: completion?.is_completed === true, terminal: terminalSummaryFromRpc(completion) };
   } catch (err: any) {
     console.error('Erro em processBatchChunkAction:', err);
     let message = err.message || 'Erro no lote.';
+    let terminal: ProductUpdateTerminalSummary | undefined;
     if (finalizeOnError) {
-      try { await finalizeOnError(message); }
+      try { terminal = await finalizeOnError(message); }
       catch (finalizeError: any) { message += `; ${finalizeError.message || 'Consolidação não confirmada'}`; }
     }
-    return { processed: 0, applied: appliedInChunk, skipped: skippedInChunk, failed: failedInChunk, isCompleted: false, error: message };
+    return { processed: 0, applied: appliedInChunk, skipped: skippedInChunk, failed: failedInChunk,
+      isCompleted: false, terminal, error: message };
   }
 }
 
@@ -1281,6 +1543,64 @@ export async function getJobsHistoryAction(): Promise<{ success: boolean; jobs?:
     return { success: true, jobs: jobs || [] };
   } catch (err: any) {
     return { success: false, error: err.message || 'Erro ao listar histórico.' };
+  }
+}
+
+// Lightweight read-only endpoint used by the independent HTTP polling route.
+export async function getOwnedJobProgressAction(jobId: string): Promise<OwnedJobProgress | null> {
+  try {
+    const { supabase, userId } = await requireProductUpdateMaster();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(jobId)) return null;
+    const base = 'status,total_rows,expected_rows,next_row_index,active_chunk_end,changed_rows,unchanged_rows,failed_rows,conflict_rows,created_at,started_at,completed_at,active_worker_ms,error_message';
+    const controls = resumeProductUpdateEnabled();
+    const fields = backgroundProductUpdateEnabled() ? `${base},execution_mode,worker_revision,worker_last_progress_at,worker_attempts,worker_resume_count,worker_paused,worker_next_attempt_at,worker_last_error` : base;
+    const { data, error } = await supabase.from('product_update_jobs').select(fields)
+      .eq('id', jobId).eq('created_by', userId).eq('security_version', 2).maybeSingle();
+    if (error || !data) return null;
+    return { ...(data as unknown as OwnedJobProgress), worker_controls_enabled: controls, observed_at: Date.now() };
+  } catch {
+    return null;
+  }
+}
+
+export async function resumeOwnedProductUpdateAction(jobId: string): Promise<{ success: boolean; error?: string; warning?: string }> {
+  try {
+    if (!resumeProductUpdateEnabled()) throw new Error('Retomada desativada.');
+    const { userId } = await requireProductUpdateMaster();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(jobId)) throw new Error('Job inválido.');
+    const { data, error } = await createAdminClient().rpc('resume_product_update_background_job', { p_job_id: jobId, p_owner_id: userId });
+    if (error || !data?.jobId) throw new Error(error?.message || 'Retomada não confirmada.');
+    try { await dispatchProductUpdate(data.jobId, data.revision); }
+    catch { return { success: true, warning: 'Retomada registrada. O envio não foi confirmado; a recuperação automática verificará o job.' }; }
+    return { success: true };
+  } catch (error) { return { success: false, error: error instanceof Error ? error.message : 'Falha na retomada.' }; }
+}
+
+export async function terminateOwnedProductUpdateAction(jobId: string, confirmation: string): Promise<{ success: boolean; error?: string }> {
+  try {
+    if (!resumeProductUpdateEnabled()) throw new Error('Controle de execução desativado.');
+    const { userId } = await requireProductUpdateMaster();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(jobId)) throw new Error('Job inválido.');
+    const { error } = await createAdminClient().rpc('terminate_product_update_background_job', {
+      p_job_id: jobId, p_owner_id: userId, p_confirmation: confirmation,
+    });
+    if (error) throw new Error(error.message);
+    return { success: true };
+  } catch (error) { return { success: false, error: error instanceof Error ? error.message : 'Falha no encerramento.' }; }
+}
+
+// REC-10: a bounded, owner-scoped list for the read-only monitor.
+export async function listOwnedProductUpdateJobsAction(): Promise<{ jobs: Array<OwnedJobProgress & { id: string; file_name: string; created_at: string }>; error?: string }> {
+  try {
+    const { supabase, userId } = await requireProductUpdateMaster();
+    const { data, error } = await supabase.from('product_update_jobs')
+      .select('id, file_name, created_at, status, total_rows, expected_rows, next_row_index, active_chunk_end, changed_rows, unchanged_rows, failed_rows, conflict_rows, started_at, completed_at, error_message')
+      .eq('created_by', userId).eq('security_version', 2)
+      .order('created_at', { ascending: false }).limit(50);
+    if (error) return { jobs: [], error: 'Não foi possível consultar os jobs.' };
+    return { jobs: (data || []) as Array<OwnedJobProgress & { id: string; file_name: string; created_at: string }> };
+  } catch {
+    return { jobs: [], error: 'Acesso ao monitor indisponível.' };
   }
 }
 
@@ -1403,4 +1723,189 @@ export async function getJobFailuresAction(jobId: string): Promise<{
     console.error('Erro em getJobFailuresAction:', err);
     return [];
   }
+}
+
+
+// REC-13: parse once, resolve each row to at most one explicitly selected
+// canonical brand, scan each candidate brand once, and seal independent V2 plans.
+export async function previewMultiBrandAction(formData: FormData, configJsonStr: string, requestedMappings: BrandMapping[]): Promise<MultiBrandPreviewResult> {
+  let importId: string | undefined;
+  let ownerId: string | undefined;
+  try {
+    if (!multiBrandProductUpdateEnabled()) throw new Error('Processamento de múltiplas marcas desativado.');
+    const { userId, profile } = await requireProductUpdateMaster();
+    ownerId = userId;
+    const base: EngineConfiguration = JSON.parse(configJsonStr);
+    if (!Array.isArray(base.actions) || base.actions.some(a => a.targetField === 'brand')) throw new Error('Alteração da marca não é permitida em uma importação múltipla.');
+    const file = formData.get('file') as File | null;
+    if (!file) throw new Error('Arquivo ausente.');
+    const buffer = await file.arrayBuffer();
+    const fileHash = await calculateFileHash(buffer);
+    const workbook = XLSX.read(new Uint8Array(buffer), { type: 'array', dense: true, cellFormula: false, cellHTML: false, cellStyles: false, cellDates: true });
+    const sheetName = base.sheetName || workbook.SheetNames[0];
+    if (!workbook.SheetNames.includes(sheetName)) throw new Error('Aba inválida.');
+    const rows = XLSX.utils.sheet_to_json<Record<string, any>>(workbook.Sheets[sheetName], { defval: '', raw: false });
+    if (!rows.length || rows.length > 100000) throw new Error('Aba vazia ou acima de 100 mil linhas. Divida a importação.');
+    const { spreadsheetColumn, dbField, normalizations } = extractIdentifierConfig(base.identifier);
+    if (!Object.prototype.hasOwnProperty.call(rows[0], spreadsheetColumn)) throw new Error('Coluna identificadora inexistente.');
+    const sourceColumn = base.brandScope?.spreadsheetBrandColumn || null;
+    const recognized = Object.keys(rows[0]).filter(key => /^(marca|brand|fabricante|marca do produto)$/i.test(key.trim()));
+    if ((sourceColumn && !recognized.includes(sourceColumn)) || (!sourceColumn && recognized.length)) throw new Error('Confirme uma coluna de marca da planilha.');
+    const sourceValues = new Set(rows.map(r => sourceColumn ? normalizeBrandLabel(r[sourceColumn]) : null));
+    if (!Array.isArray(requestedMappings) || !requestedMappings.length || requestedMappings.length > 100) throw new Error('Selecione as marcas (máximo de 100 rótulos de origem).');
+    const mappings: BrandMapping[] = [];
+    const seenSources = new Set<string | null>();
+    const brands = new Set<string>();
+    for (const mapping of requestedMappings) {
+      if (!mapping || (mapping.sourceValue !== null && typeof mapping.sourceValue !== 'string') || !Array.isArray(mapping.destinationBrands)) throw new Error('Mapeamento inválido.');
+      const source = sourceColumn ? normalizeBrandLabel(mapping.sourceValue) : null;
+      if (sourceColumn ? !source || !sourceValues.has(source) : mapping.sourceValue !== null) throw new Error('Identificação de origem inválida.');
+      if (seenSources.has(source)) throw new Error('Identificação de origem repetida.');
+      seenSources.add(source);
+      if (!mapping.destinationBrands.length || mapping.destinationBrands.length > 50 || mapping.destinationBrands.some(b => typeof b !== 'string' || !b.trim() || b.length > 128)) throw new Error('Marcas de destino inválidas.');
+      const destinations = [...new Set(mapping.destinationBrands.map(normalizeBrandLabel))];
+      destinations.forEach(b => brands.add(b));
+      mappings.push({ sourceValue: source, destinationBrands: destinations });
+    }
+    if (!brands.size || brands.size > 50) throw new Error('Selecione até 50 marcas por importação.');
+    const makeConfig = (brand: string): EngineConfiguration => ({ ...base, sheetName, brandScope: {
+      mode: 'specific', selectedBrandName: brand, ...(sourceColumn ? { spreadsheetBrandColumn: sourceColumn } : {}),
+    } });
+    for (const brand of brands) { const config = makeConfig(brand); validateCompanyAdminScope(profile, config.scope); validateSecureGlobalConfiguration(config); }
+    await assertEligibleSelectedOwners(userId, base, [...brands]);
+    const bySource = new Map(mappings.map(m => [m.sourceValue, m.destinationBrands]));
+    const referencesByBrand = new Map<string, Set<string>>([...brands].map(b => [b, new Set<string>()]));
+    const partitionRows = rows.map((row, i) => {
+      const sourceValue = sourceColumn ? normalizeBrandLabel(row[sourceColumn]) : null;
+      const value = String(row[spreadsheetColumn] ?? '');
+      for (const brand of bySource.get(sourceValue) || []) referencesByBrand.get(brand)!.add(value);
+      return { sourceValue, key: applyStringNormalizations(value, normalizations), originalRow: Number.isInteger(row.__rowNum__) ? row.__rowNum__ + 1 : i + 2 };
+    });
+    const admin = createAdminClient();
+    const productsByBrand = new Map<string, any[]>();
+    const keysByBrand = new Map<string, Set<string>>();
+    let candidateCount = 0;
+    for (const brand of brands) {
+      const config = makeConfig(brand);
+      // Brand inference must not depend on which users are selected for writes.
+      // The actual per-brand preview reapplies the approved user/org scope.
+      const inferenceConfig: EngineConfiguration = { ...config, scope: { type: 'PLATFORM_GLOBAL' }, userScope: { mode: 'all' } };
+      const found = await fetchProductsByBatches(admin, dbField, [...referencesByBrand.get(brand)!], getDynamicProductSelectColumns(config.actions), inferenceConfig, normalizations);
+      const exact = filterProductsByBrandScope(found, config.brandScope);
+      candidateCount += exact.length;
+      if (candidateCount > 500000) throw new Error('Mais de 500 mil candidatos; divida a importação.');
+      productsByBrand.set(brand, exact);
+      keysByBrand.set(brand, new Set(exact.map(p => applyStringNormalizations(p[dbField], normalizations)).filter(Boolean)));
+    }
+    const partition = partitionMultiBrandRows(partitionRows, mappings, keysByBrand, !!sourceColumn);
+    // Ambiguous rows are reported, not sealed or eligible for execution.
+    const persist = partition.summary.ambiguousRows === 0 && partition.summary.eligibleRows > 0;
+    if (persist) {
+      const { data, error } = await admin.from('product_update_imports').insert({ owner_id: userId, file_name: file.name, file_hash: fileHash,
+        sheet_name: sheetName, configuration: { base, mappings }, summary: partition.summary, expected_members: brands.size }).select('id').single();
+      if (error || !data) throw new Error(error?.message || 'Não foi possível criar a importação.');
+      importId = data.id;
+    }
+    const members: MultiBrandMemberPreview[] = [];
+    let totalOperations = 0;
+    for (const brand of [...brands].sort()) {
+      const indices = partition.groups.get(brand) || [];
+      const member: MultiBrandMemberPreview = { brand, eligibleRows: indices.length, matchedRows: 0, matchedProducts: 0,
+        changedProducts: 0, changedFields: 0, notFoundRows: 0, invalidRows: 0, consolidatedOperations: 0 };
+      let planId: string | null = null;
+      if (indices.length) {
+        const assignedKeys = new Set(indices.map(i => partitionRows[i].key).filter(Boolean));
+        const products = (productsByBrand.get(brand) || []).filter(p => assignedKeys.has(applyStringNormalizations(p[dbField], normalizations)));
+        const preview = await previewEngineInternal(formData, JSON.stringify(makeConfig(brand)), {
+          fileHash, sheetName, rawData: rows, eligibleRows: indices.map(i => rows[i]), products, importId, persistPlan: persist,
+        });
+        if (preview.error) throw new Error(`${brand}: ${preview.error}`);
+        Object.assign(member, { matchedRows: preview.matchedRows, matchedProducts: preview.matchedProducts || 0,
+          changedProducts: preview.changedProducts || 0, changedFields: preview.changedFields || 0, notFoundRows: preview.notFoundRows,
+          invalidRows: preview.invalidRows || 0, consolidatedOperations: preview.consolidatedOperations || 0,
+          sampleDetails: preview.sampleDetails.slice(0, 5).map(detail => ({ ...detail, rowNumber: partitionRows[indices[detail.rowNumber - 1]]?.originalRow ?? detail.rowNumber })),
+        });
+        planId = preview.planId || null;
+      }
+      totalOperations += member.changedFields;
+      if (totalOperations > 250000) throw new Error('Mais de 250 mil operações na importação; divida o arquivo.');
+      members.push(member);
+      if (importId) {
+        const { sampleDetails: _samples, ...metrics } = member;
+        const { error } = await admin.from('product_update_import_members').insert({ import_id: importId, brand,
+          eligible_rows: member.eligibleRows, plan_id: planId, preview: metrics });
+        if (error) throw new Error(error.message);
+      }
+    }
+    if (importId) {
+      if (totalOperations > 0) {
+        const { error } = await admin.rpc('seal_product_update_import', { p_import_id: importId, p_owner_id: userId });
+        if (error) throw new Error(error.message);
+      } else {
+        await admin.rpc('abort_product_update_import', { p_import_id: importId, p_owner_id: userId, p_error: 'Nenhuma alteração elegível' });
+        importId = undefined;
+      }
+    }
+    return { importId, fileHash, summary: partition.summary, samples: partition.samples, members };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Falha no preview de múltiplas marcas.';
+    if (importId && ownerId) {
+      try { await createAdminClient().rpc('abort_product_update_import', { p_import_id: importId, p_owner_id: ownerId, p_error: message }); } catch { /* Unapproved group remains unusable. */ }
+    }
+    return { members: [], error: message };
+  }
+}
+
+export async function createMultiBrandJobsAction(importId: string, fileHash: string, confirmation: string): Promise<{ importId?: string; warning?: string; error?: string }> {
+  try {
+    if (!multiBrandProductUpdateEnabled()) throw new Error('Processamento de múltiplas marcas desativado.');
+    const { userId } = await requireProductUpdateMaster();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(importId) || !/^[0-9a-f]{64}$/.test(fileHash)) throw new Error('Importação inválida.');
+    const { data, error } = await createAdminClient().rpc('claim_product_update_import', { p_import_id: importId, p_owner_id: userId, p_file_hash: fileHash, p_confirmation: confirmation });
+    if (error || !data?.importId || !Array.isArray(data.jobs)) throw new Error(error?.message || 'Aprovação não confirmada.');
+    let dispatchFailures = 0;
+    // Each child is durable before any event is sent. Recovery covers failed sends.
+    const pending = (data.jobs as { jobId: string; revision: number; status: string }[]).filter(job => ['pending', 'processing'].includes(job.status));
+    try { await dispatchProductUpdates(pending); } catch { dispatchFailures = pending.length; }
+    return { importId: data.importId, warning: dispatchFailures ? `${dispatchFailures} despachos não confirmados; os jobs foram salvos e serão verificados pela recuperação.` : undefined };
+  } catch (error) { return { error: error instanceof Error ? error.message : 'Falha ao aprovar a importação.' }; }
+}
+
+export async function listOwnedProductUpdateImportsAction(): Promise<{ imports: { id: string; file_name: string; created_at: string; status: string }[]; error?: string }> {
+  try {
+    const { userId } = await requireProductUpdateMaster();
+    if (!multiBrandProductUpdateEnabled()) return { imports: [] };
+    const { data, error } = await createAdminClient().from('product_update_imports').select('id,file_name,created_at,status')
+      .eq('owner_id', userId).eq('status', 'claimed').order('created_at', { ascending: false }).limit(30);
+    if (error) throw new Error(error.message);
+    return { imports: data || [] };
+  } catch { return { imports: [], error: 'Importações indisponíveis.' }; }
+}
+
+export async function getOwnedProductUpdateImportAction(importId: string): Promise<MultiBrandImportProgress | null> {
+  try {
+    const { userId } = await requireProductUpdateMaster();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(importId)) return null;
+    const admin = createAdminClient();
+    const { data: group, error: groupError } = await admin.from('product_update_imports').select('id,file_name,created_at,status,summary').eq('id', importId).eq('owner_id', userId).eq('status', 'claimed').maybeSingle();
+    if (groupError || !group) return null;
+    const { data: members, error: memberError } = await admin.from('product_update_import_members').select('brand,eligible_rows,plan_id,preview').eq('import_id', importId).order('brand');
+    if (memberError || !members) return null;
+    const { data: plans, error: planError } = await admin.from('product_update_plans').select('id,job_id').eq('import_id', importId).eq('owner_id', userId);
+    if (planError || !plans || plans.length !== members.filter(m => m.plan_id !== null).length ||
+        members.some(m => m.plan_id && !plans.some(p => p.id === m.plan_id && typeof p.job_id === 'string'))) return null;
+    const jobIds = plans.map(p => p.job_id).filter((id): id is string => typeof id === 'string');
+    if (!jobIds.length) return null;
+    const { data: jobs, error: jobError } = await admin.from('product_update_jobs').select('id,status,total_rows,expected_rows,next_row_index,active_chunk_end,changed_rows,unchanged_rows,failed_rows,conflict_rows,created_at,started_at,completed_at,active_worker_ms,error_message,execution_mode,worker_revision,worker_last_progress_at,worker_attempts,worker_resume_count,worker_paused,worker_next_attempt_at,worker_last_error')
+      .in('id', jobIds).eq('created_by', userId).eq('security_version', 2).eq('execution_mode', 'background');
+    if (jobError || !jobs || jobs.length !== jobIds.length) return null;
+    const planJobs = new Map(plans.map(p => [p.id, p.job_id]));
+    const observedAt = Date.now();
+    const progressByJob = new Map(jobs.map(j => [j.id, { ...j, observed_at: observedAt } as OwnedJobProgress]));
+    return { id: group.id, fileName: group.file_name, createdAt: group.created_at, status: group.status, summary: group.summary,
+      members: members.map(m => {
+        const jobId = m.plan_id ? planJobs.get(m.plan_id) || null : null;
+        return { ...m.preview as MultiBrandMemberPreview, brand: m.brand, eligibleRows: m.eligible_rows, jobId, progress: jobId ? progressByJob.get(jobId) || null : null };
+      }) };
+  } catch { return null; }
 }
