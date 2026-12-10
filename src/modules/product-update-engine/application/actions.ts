@@ -35,6 +35,20 @@ async function requireProductUpdateAccess() {
   }
 
   const supabase = await createClient();
+  const {
+    data: { user: authenticatedUser },
+    error: authError,
+  } = await supabase.auth.getUser();
+
+  if (authError || !authenticatedUser) {
+    throw new Error('Sessão inválida ou expirada.');
+  }
+
+  if (authenticatedUser.id !== userId) {
+    throw new Error(
+      'Encerre o modo de acesso como outro usuário antes de utilizar a Atualização Inteligente.'
+    );
+  }
   const { data: profile, error } = await supabase
     .from('profiles')
     .select('id, role, organization_id, company_id')
@@ -51,8 +65,9 @@ async function requireProductUpdateAccess() {
   const isCompanyAdmin = ['company_admin', 'admin_company'].includes(role);
   const isRepresentative = role === 'representative' || role === 'rep';
 
-  if (!isMaster && !isAdmin && !isCompanyAdmin && !isRepresentative) {
-    throw new Error('Acesso negado.');
+  // SEC-01B: liberacao temporaria apenas para a Torre de Controle.
+  if (!isMaster) {
+    throw new Error('Atualização Inteligente temporariamente restrita ao Master.');
   }
 
   return { userId, supabase, profile, isMaster, isAdmin, isCompanyAdmin, isRepresentative };
@@ -103,6 +118,55 @@ function validateCompanyAdminScope(profile: any, scope: any): void {
   }
 }
 
+// Escopo temporario de homologacao: catalogo global, marca especifica.
+function validateSecureGlobalConfiguration(config: EngineConfiguration): void {
+  const scope = config.scope;
+  if (!scope || !['GLOBAL', 'PLATFORM_GLOBAL'].includes(scope.type)) {
+    throw new Error('Escopo indisponível nesta versão de homologação.');
+  }
+  if (config.brandScope?.mode !== 'specific' || !config.brandScope.selectedBrandName?.trim()) {
+    throw new Error('Selecione uma marca específica.');
+  }
+  const validIds = (ids: unknown): ids is string[] => Array.isArray(ids) &&
+    ids.every(id => typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id));
+  if (config.userScope && !['all', 'specific'].includes(config.userScope.mode)) {
+    throw new Error('Modo de usuários inválido.');
+  }
+  if (config.userScope?.mode === 'specific' &&
+      (!validIds(config.userScope.targetUserIds) || !config.userScope.targetUserIds.length)) {
+    throw new Error('Selecione pelo menos um usuário válido.');
+  }
+  for (const ids of [scope.targetUserIds, scope.targetCompanyIds, scope.targetOrganizationIds]) {
+    if (ids !== undefined && !validIds(ids)) throw new Error('Lista de escopo inválida.');
+  }
+  const { dbField } = extractIdentifierConfig(config.identifier);
+  if (!['reference_code', 'reference_id', 'sku', 'barcode'].includes(dbField)) {
+    throw new Error('Identificador não autorizado nesta versão.');
+  }
+  if (!Array.isArray(config.actions) || !config.actions.length) throw new Error('Informe pelo menos uma ação.');
+  const fields = new Set<string>();
+  for (const act of config.actions) {
+    const def = getFieldDefinition(act.targetLayer, act.targetField);
+    if (!def || act.targetLayer !== 'global' || !def.allowGlobal || def.table !== 'products' ||
+        !validateLayerScopeCompatibility(act.targetLayer, scope).valid) {
+      throw new Error('Campo ou camada não autorizada.');
+    }
+    if (fields.has(def.column)) throw new Error('Não repita o mesmo campo em uma importação.');
+    fields.add(def.column);
+  }
+  if (fields.has('brand') && fields.size !== 1) throw new Error('Alterações de marca exigem um processamento exclusivo.');
+}
+
+function filterProductsBySecureScope(products: any[], config: EngineConfiguration): any[] {
+  const scope = config.scope!;
+  return filterProductsByBrandScope(products, config.brandScope).filter(p => {
+    const matches = (ids: string[] | undefined, value: unknown) => !ids?.length || ids.includes(String(value));
+    return matches(scope.targetUserIds, p.user_id) &&
+      matches(scope.targetCompanyIds, p.company_id) && matches(scope.targetOrganizationIds, p.organization_id) &&
+      (config.userScope?.mode !== 'specific' || matches(config.userScope.targetUserIds, p.user_id));
+  });
+}
+
 function extractIdentifierConfig(identifier: any): { spreadsheetColumn: string; dbField: string; normalizations: NormalizerRule[] } {
   const spreadsheetColumn = identifier?.spreadsheetColumn || identifier?.mappings?.find((m: any) => m.dbField !== 'brand')?.spreadsheetColumn || 'REFERENCIA';
   const dbField = identifier?.dbField || identifier?.mappings?.find((m: any) => m.dbField !== 'brand')?.dbField || 'reference_code';
@@ -118,12 +182,21 @@ function filterSpreadsheetRowsByBrand(
   brandScope?: any,
   identifierMappings?: any[]
 ): Record<string, any>[] {
-  if (!brandScope || brandScope.mode === 'all' || !brandScope.selectedBrandName) {
+  if (!brandScope || brandScope.mode === 'all') {
     return rawData;
   }
 
-  const selectedBrand = String(brandScope.selectedBrandName).trim();
-  if (!selectedBrand) return rawData;
+  if (brandScope.mode !== 'specific') {
+    throw new Error('Modo de seleção de marca inválido.');
+  }
+
+  const selectedBrand = String(
+    brandScope.selectedBrandName || ''
+  ).trim();
+
+  if (!selectedBrand) {
+    throw new Error('Selecione uma marca válida.');
+  }
 
   const targetBrandNorm = normalizeProductKey(selectedBrand, { rules: ['trim', 'uppercase'] });
 
@@ -143,12 +216,51 @@ function filterSpreadsheetRowsByBrand(
     const val = row[brandCol];
     if (val === null || val === undefined || val === '') return false;
     const rowBrandNorm = normalizeProductKey(val, { rules: ['trim', 'uppercase'] });
-    return rowBrandNorm === targetBrandNorm || rowBrandNorm.includes(targetBrandNorm) || targetBrandNorm.includes(rowBrandNorm);
+    return rowBrandNorm === targetBrandNorm;
   });
 
-  return filtered.length > 0 ? filtered : rawData;
-}
+  if (filtered.length === 0) {
+    throw new Error(
+      'Nenhuma linha da planilha corresponde à marca selecionada.'
+    );
+  }
 
+  return filtered;
+}
+function filterProductsByBrandScope(
+  products: any[],
+  brandScope?: EngineConfiguration['brandScope']
+): any[] {
+  if (!brandScope || brandScope.mode === 'all') {
+    return products;
+  }
+
+  if (brandScope.mode !== 'specific') {
+    throw new Error('Escopo de marca inválido.');
+  }
+
+  const selectedBrand = String(
+    brandScope.selectedBrandName || ''
+  ).trim();
+
+  if (!selectedBrand) {
+    throw new Error('Marca não informada.');
+  }
+
+  const normalizedBrand = normalizeProductKey(
+    selectedBrand,
+    { rules: ['trim', 'uppercase'] }
+  );
+
+  return products.filter((product) => {
+    const productBrand = normalizeProductKey(
+      String(product.brand || ''),
+      { rules: ['trim', 'uppercase'] }
+    );
+
+    return productBrand === normalizedBrand;
+  });
+}
 async function fetchProductsByBatches(
   queryClient: any,
   dbField: string,
@@ -187,6 +299,7 @@ async function fetchProductsByBatches(
       let query = queryClient
         .from('products')
         .select(selectColumns)
+        .order('id', { ascending: true })
         .range(offset, offset + PAGE_SIZE - 1)
         .in(dbField, chunk);
 
@@ -464,6 +577,7 @@ export async function previewEngineAction(formData: FormData, configJsonStr: str
     const config: EngineConfiguration = JSON.parse(configJsonStr);
 
     validateCompanyAdminScope(profile, config.scope);
+    validateSecureGlobalConfiguration(config);
 
     const isGlobalScope = ['PLATFORM_GLOBAL', 'GLOBAL'].includes(config.scope?.type || 'GLOBAL');
     const queryClient = isMaster && isGlobalScope ? createAdminClient() : supabase;
@@ -500,22 +614,6 @@ export async function previewEngineAction(formData: FormData, configJsonStr: str
 
     const selectColumns = getDynamicProductSelectColumns(config.actions);
 
-    // Debug probe for HER 0404/G ZI9
-    try {
-      const debugProbe = await queryClient
-        .from('products')
-        .select('id, reference_code, organization_id, user_id, brand')
-        .eq('reference_code', 'HER 0404/G ZI9');
-
-      console.log('[DEBUG SINGLE PRODUCT PROBE]', {
-        error: debugProbe.error,
-        count: debugProbe.data?.length,
-        rows: debugProbe.data,
-      });
-    } catch (debugErr) {
-      console.error('[DEBUG SINGLE PRODUCT PROBE EXCEPTION]', debugErr);
-    }
-
     const rawSearchValues = eligibleRawData.map((row) => row[spreadsheetColumn]);
     const productsList = await fetchProductsByBatches(
       queryClient,
@@ -526,7 +624,13 @@ export async function previewEngineAction(formData: FormData, configJsonStr: str
       normalizations
     );
 
-    const lookupMap = buildLookupMap(productsList, dbField, normalizations);
+    const scopedProducts = filterProductsBySecureScope(productsList, config);
+
+    const lookupMap = buildLookupMap(
+      scopedProducts,
+      dbField,
+      normalizations
+    );
 
     let matchedSpreadsheetRows = 0;
     let totalMatchedProducts = 0;
@@ -778,8 +882,8 @@ export async function previewEngineAction(formData: FormData, configJsonStr: str
           rowStatus === 'READY'
             ? `${matchedProds.length} produto(s) em ${orgProdsMap.size} organização(ões).`
             : rowStatus === 'PARTIAL_CHANGE'
-            ? `${lineChangedCount} a alterar, ${lineNoChangeCount} sem alteração.`
-            : 'Produtos localizados já estão atualizados.',
+              ? `${lineChangedCount} a alterar, ${lineNoChangeCount} sem alteração.`
+              : 'Produtos localizados já estão atualizados.',
       };
 
       if (proposedList.length > 0) {
@@ -839,9 +943,10 @@ export async function createJobAction(
   metrics?: Record<string, any>
 ): Promise<{ jobId?: string; error?: string }> {
   try {
-    const { userId, supabase, profile } = await requireProductUpdateAccess();
+    const { userId, profile } = await requireProductUpdateAccess();
     const config: EngineConfiguration = JSON.parse(configJsonStr);
     validateCompanyAdminScope(profile, config.scope);
+    validateSecureGlobalConfiguration(config);
     const configHash = computeConfigHash(config);
     config.configHash = configHash;
 
@@ -851,9 +956,13 @@ export async function createJobAction(
       previewGeneratedAt: new Date().toISOString(),
     };
 
-    const { data: job, error: jobErr } = await supabase
+    if (!fileHash || !/^[0-9a-f]{64}$/.test(fileHash)) {
+      return { error: 'Hash SHA-256 da planilha obrigatório.' };
+    }
+    const { data: job, error: jobErr } = await createAdminClient()
       .from('product_update_jobs')
       .insert({
+        security_version: 2,
         file_name: fileName,
         file_hash: fileHash || '',
         sheet_name: sheetName,
@@ -878,7 +987,15 @@ export async function processBatchChunkAction(
   chunkSize: number,
   formData: FormData
 ): Promise<{ processed: number; applied: number; skipped: number; failed: number; isCompleted: boolean; error?: string }> {
+  let finalizeOnError: ((message: string) => Promise<void>) | undefined;
+  let appliedInChunk = 0;
+  let skippedInChunk = 0;
+  let failedInChunk = 0;
   try {
+    if (!Number.isSafeInteger(chunkRowIndex) || chunkRowIndex < 0 ||
+        !Number.isSafeInteger(chunkSize) || chunkSize < 1 || chunkSize > 500) {
+      throw new Error('Índice ou tamanho de lote inválido.');
+    }
     const { userId, supabase, profile, isMaster } = await requireProductUpdateAccess();
 
     const { data: job, error: jobErr } = await supabase
@@ -891,12 +1008,16 @@ export async function processBatchChunkAction(
       return { processed: 0, applied: 0, skipped: 0, failed: 0, isCompleted: false, error: 'Job não encontrado.' };
     }
 
-    if (job.created_by !== userId && !['master', 'admin'].includes(profile.role)) {
-      return { processed: 0, applied: 0, skipped: 0, failed: 0, isCompleted: false, error: 'Acesso negado.' };
+    if (job.created_by !== userId || job.security_version !== 2) {
+      return { processed: 0, applied: 0, skipped: 0, failed: 0, isCompleted: false, error: 'Job legado ou de outro operador.' };
+    }
+    if (!['pending', 'processing'].includes(job.status)) {
+      return { processed: 0, applied: 0, skipped: 0, failed: 0, isCompleted: false, error: 'Job não está disponível para processamento.' };
     }
 
     const config: EngineConfiguration = job.configuration as any;
     validateCompanyAdminScope(profile, config.scope);
+    validateSecureGlobalConfiguration(config);
 
     const isGlobalScope = ['PLATFORM_GLOBAL', 'GLOBAL'].includes(config.scope?.type || 'GLOBAL');
     const queryClient = isMaster && isGlobalScope ? createAdminClient() : supabase;
@@ -909,7 +1030,7 @@ export async function processBatchChunkAction(
     const arrayBuffer = await file.arrayBuffer();
     const currentFileHash = await calculateFileHash(arrayBuffer);
 
-    if (job.file_hash && currentFileHash !== job.file_hash) {
+    if (!job.file_hash || currentFileHash !== job.file_hash) {
       return {
         processed: 0,
         applied: 0,
@@ -919,6 +1040,13 @@ export async function processBatchChunkAction(
         error: 'O arquivo enviado não corresponde ao arquivo aprovado na prévia.',
       };
     }
+
+    const finalize = async (message: string | null = null) => {
+      const { error } = await supabase.rpc('finalize_product_update_job_v2', {
+        p_job_id: jobId, p_error: message,
+      });
+      if (error) throw new Error(`Falha na consolidação do job: ${error.message}`);
+    };
 
     const workbook = XLSX.read(new Uint8Array(arrayBuffer), {
       type: 'array',
@@ -934,12 +1062,13 @@ export async function processBatchChunkAction(
     const eligibleRawData = filterSpreadsheetRowsByBrand(rawData, config.brandScope, (config.identifier as any).mappings);
 
     const chunkData = eligibleRawData.slice(chunkRowIndex, chunkRowIndex + chunkSize);
-    const isCompleted = chunkRowIndex + chunkSize >= eligibleRawData.length;
-
-    if (chunkData.length === 0) {
-      await queryClient.from('product_update_jobs').update({ status: 'completed', completed_at: new Date().toISOString() }).eq('id', jobId);
-      return { processed: 0, applied: 0, skipped: 0, failed: 0, isCompleted: true };
-    }
+    if (chunkData.length === 0) throw new Error('Lote vazio ou fora da planilha.');
+    const chunkEnd = chunkRowIndex + chunkData.length;
+    const { error: reservationError } = await supabase.rpc('begin_product_update_chunk_v2', {
+      p_job_id: jobId, p_start: chunkRowIndex, p_end: chunkEnd, p_total: eligibleRawData.length,
+    });
+    if (reservationError) throw new Error(reservationError.message);
+    finalizeOnError = async (message) => { await finalize(message); };
 
     const { spreadsheetColumn, dbField, normalizations } = extractIdentifierConfig(config.identifier);
     const selectColumns = getDynamicProductSelectColumns(config.actions);
@@ -954,7 +1083,13 @@ export async function processBatchChunkAction(
       normalizations
     );
 
-    const lookupMap = buildLookupMap(productsList, dbField, normalizations);
+    const scopedProducts = filterProductsBySecureScope(productsList, config);
+
+    const lookupMap = buildLookupMap(
+      scopedProducts,
+      dbField,
+      normalizations
+    );
 
     let skippedRows = 0;
     let noChangeCount = 0;
@@ -1011,14 +1146,19 @@ export async function processBatchChunkAction(
             continue;
           }
 
-          const { data: jobItem, error: itemErr } = await queryClient
+          const operationKey = `${jobId}:${matchedProd.id}:${fieldDef.column}`;
+          let { data: jobItem, error: itemErr } = await queryClient
             .from('product_update_job_items')
             .insert({
               job_id: jobId,
               row_number: actualRowIndex,
               product_id: matchedProd.id,
-              company_id: matchedProd.company_id || matchedProd.organization_id,
-              user_id: matchedProd.user_id,
+              security_version: 2,
+              operation_key: operationKey,
+              company_id: matchedProd.company_id ?? null,
+              organization_id: matchedProd.organization_id ?? null,
+              brand_snapshot: matchedProd.brand ?? null,
+              user_id: matchedProd.user_id ?? null,
               target_layer: act.targetLayer,
               target_table: fieldDef.table,
               target_record_id: matchedProd.id,
@@ -1028,103 +1168,51 @@ export async function processBatchChunkAction(
               action_type: act.operation,
               status: 'pending',
             })
-            .select('id')
+            .select('id, status, row_number')
             .single();
 
-          if (itemErr || !jobItem) {
-            console.error('[JOB ITEM INSERT ERROR]', itemErr);
-            skippedRows++;
-            continue;
+          if (itemErr?.code === '23505') {
+            const existing = await queryClient.from('product_update_job_items')
+              .select('id, status, row_number').eq('operation_key', operationKey).single();
+            jobItem = existing.data;
+            itemErr = existing.error;
           }
-
-          const scopeType = config.scope?.type || 'GLOBAL';
-          rpcRows.push({
-            job_item_id: jobItem.id,
-            product_id: matchedProd.id,
-            target_table: fieldDef.table,
-            target_field: fieldDef.column,
-            target_type: fieldDef.type,
-            old_value: currentDbVal,
-            new_value: newVal,
-            organization_id: matchedProd.organization_id || (scopeType === 'ORGANIZATION' ? matchedProd.company_id : undefined),
-            company_id: matchedProd.company_id || (scopeType === 'COMPANY' ? matchedProd.organization_id : undefined),
-            user_id: matchedProd.user_id,
-          });
+          if (itemErr || !jobItem) throw new Error(itemErr?.message || 'Falha ao registrar item de auditoria.');
+          if (jobItem.row_number !== actualRowIndex) {
+            throw new Error('Produto/campo repetido em linhas diferentes da planilha.');
+          }
+          if (jobItem.status !== 'pending') { skippedRows++; continue; }
+          if (!rpcRows.some(r => r.job_item_id === jobItem!.id)) rpcRows.push({ job_item_id: jobItem.id });
         }
       }
     }
 
-    let applied = 0;
-    let unchanged = 0;
-    let conflicts = 0;
-    let failed = 0;
-
-    if (rpcRows.length > 0) {
-      const { data: rpcResult, error: rpcError } = await queryClient.rpc('apply_product_update_batch', {
+    const RPC_BATCH_SIZE = 200;
+    for (let offset = 0; offset < rpcRows.length; offset += RPC_BATCH_SIZE) {
+      const { data: rpcResult, error: rpcError } = await supabase.rpc('apply_product_update_batch', {
         p_job_id: jobId,
-        p_rows: rpcRows,
+        p_rows: rpcRows.slice(offset, offset + RPC_BATCH_SIZE),
       });
-
-      if (rpcError) {
-        console.error('RPC apply_product_update_batch error:', rpcError);
-        const pendingIds = rpcRows.map((r) => r.job_item_id);
-        await queryClient
-          .from('product_update_job_items')
-          .update({ status: 'failed', error_message: rpcError.message })
-          .in('id', pendingIds);
-        await queryClient.from('product_update_jobs').update({ status: 'failed', error_message: rpcError.message, completed_at: new Date().toISOString() }).eq('id', jobId);
-        return { processed: chunkData.length, applied: 0, skipped: 0, failed: rpcRows.length, isCompleted: true, error: rpcError.message };
-      }
-
-      applied = rpcResult?.applied || 0;
-      unchanged = rpcResult?.unchanged || 0;
-      conflicts = rpcResult?.conflicts || 0;
-      failed = rpcResult?.failed || 0;
-
-      // Fallback de resiliência para campos da whitelist (ex: reference_id em bancos que ainda não rodaram a nova migration)
-      if (failed > 0) {
-        const { data: failedItems } = await queryClient
-          .from('product_update_job_items')
-          .select('id, product_id, target_field, new_value')
-          .eq('job_id', jobId)
-          .eq('status', 'failed')
-          .ilike('error_message', '%whitelist%');
-
-        if (failedItems && failedItems.length > 0) {
-          for (const item of failedItems) {
-            const field = String(item.target_field).trim();
-            const { error: directErr } = await queryClient
-              .from('products')
-              .update({ [field]: item.new_value, updated_at: new Date().toISOString() })
-              .eq('id', item.product_id);
-
-            if (!directErr) {
-              await queryClient
-                .from('product_update_job_items')
-                .update({ status: 'applied', applied_at: new Date().toISOString(), error_message: null })
-                .eq('id', item.id);
-              applied++;
-              failed = Math.max(0, failed - 1);
-            }
-          }
-        }
-      }
+      if (rpcError) throw new Error(rpcError.message);
+      appliedInChunk += rpcResult?.applied || 0;
+      skippedInChunk += rpcResult?.unchanged || 0;
+      failedInChunk += (rpcResult?.conflicts || 0) + (rpcResult?.failed || 0);
     }
-
-    if (isCompleted) {
-      const totalErrors = conflicts + failed;
-      const status = totalErrors > 0 ? (applied > 0 ? 'partially_completed' : 'failed') : 'completed';
-      await queryClient
-        .from('product_update_jobs')
-        .update({ status, completed_at: new Date().toISOString() })
-        .eq('id', jobId);
-    }
-
-    const skipped = skippedRows + noChangeCount + unchanged;
-    return { processed: chunkData.length, applied, skipped, failed: conflicts + failed, isCompleted };
+    skippedInChunk += skippedRows + noChangeCount;
+    const { data: completion, error: completionError } = await supabase.rpc('complete_product_update_chunk_v2', {
+      p_job_id: jobId, p_start: chunkRowIndex, p_end: chunkEnd,
+    });
+    if (completionError) throw new Error(completionError.message);
+    finalizeOnError = undefined;
+    return { processed: chunkData.length, applied: appliedInChunk, skipped: skippedInChunk, failed: failedInChunk, isCompleted: completion?.is_completed === true };
   } catch (err: any) {
     console.error('Erro em processBatchChunkAction:', err);
-    return { processed: 0, applied: 0, skipped: 0, failed: 0, isCompleted: false, error: err.message || 'Erro no lote.' };
+    let message = err.message || 'Erro no lote.';
+    if (finalizeOnError) {
+      try { await finalizeOnError(message); }
+      catch (finalizeError: any) { message += `; ${finalizeError.message || 'Consolidação não confirmada'}`; }
+    }
+    return { processed: 0, applied: appliedInChunk, skipped: skippedInChunk, failed: failedInChunk, isCompleted: false, error: message };
   }
 }
 
@@ -1134,56 +1222,46 @@ export async function rollbackJobAction(jobId: string): Promise<{ success: boole
 
     const { data: job } = await supabase.from('product_update_jobs').select('*').eq('id', jobId).single();
     if (!job) return { success: false, rolledBack: 0, conflicts: 0, errors: ['Job não encontrado.'] };
-    if (job.created_by !== userId && !['master', 'admin'].includes(profile.role)) {
-      return { success: false, rolledBack: 0, conflicts: 0, errors: ['Acesso negado. Se você não é o criador deste job, não pode desfazê-lo.'] };
+    if (job.created_by !== userId || job.security_version !== 2) {
+      return { success: false, rolledBack: 0, conflicts: 0, errors: ['Job legado ou de outro operador: revisão obrigatória.'] };
     }
 
     const config: EngineConfiguration = job.configuration as any;
     validateCompanyAdminScope(profile, config.scope);
+    validateSecureGlobalConfiguration(config);
 
     const isGlobalScope = ['PLATFORM_GLOBAL', 'GLOBAL'].includes(config.scope?.type || 'GLOBAL');
     const queryClient = isMaster && isGlobalScope ? createAdminClient() : supabase;
 
-    // Fetch only applied items that have not been rolled back yet
-    const { data: items } = await queryClient
-      .from('product_update_job_items')
-      .select('id')
-      .eq('job_id', jobId)
-      .eq('status', 'applied')
-      .is('rollback_status', null);
-
-    if (!items || items.length === 0) {
-      return { success: true, rolledBack: 0, conflicts: 0, errors: ['Nenhum item elegível para rollback.'] };
-    }
-
-    const itemIds = items.map((i: any) => i.id);
     let rolledBack = 0;
     let conflicts = 0;
     const errors: string[] = [];
-
     const BATCH_SIZE = 200;
-    for (let i = 0; i < itemIds.length; i += BATCH_SIZE) {
-      const batchIds = itemIds.slice(i, i + BATCH_SIZE);
-
-      const { data: rpcResult, error: rpcError } = await queryClient.rpc('rollback_product_update_batch', {
-        p_job_id: jobId,
-        p_item_ids: batchIds,
+    // A cada lote, os itens processados saem do filtro; nao usar offset.
+    for (;;) {
+      const { data: items, error: itemsError } = await queryClient
+        .from('product_update_job_items').select('id')
+        .eq('job_id', jobId).eq('status', 'applied').is('rollback_status', null)
+        .order('id', { ascending: true }).limit(BATCH_SIZE);
+      if (itemsError) { errors.push(itemsError.message); break; }
+      if (!items?.length) break;
+      const { data: rpcResult, error: rpcError } = await supabase.rpc('rollback_product_update_batch', {
+        p_job_id: jobId, p_item_ids: items.map((i: any) => i.id),
       });
-
-      if (rpcError) {
-        console.error('RPC rollback_product_update_batch error:', rpcError);
-        errors.push(`Falha no lote de rollback ${i / BATCH_SIZE + 1}: ${rpcError.message}`);
-        continue;
-      }
-
+      if (rpcError) { errors.push(rpcError.message); break; }
       rolledBack += rpcResult?.restored || 0;
       conflicts += rpcResult?.conflicts || 0;
-      if ((rpcResult?.failed || 0) > 0) {
-        errors.push(`${rpcResult.failed} itens falharam no rollback do lote ${i / BATCH_SIZE + 1}.`);
+      const failed = rpcResult?.failed || 0;
+      if (failed) errors.push(`${failed} itens falharam no rollback.`);
+      if (!(rpcResult?.restored || rpcResult?.conflicts || failed || rpcResult?.already_processed)) {
+        errors.push('Rollback sem avanço; consulte o histórico.'); break;
       }
     }
-
-    return { success: true, rolledBack, conflicts, errors };
+    const { data: finalJob, error: finalError } = await supabase.from('product_update_jobs')
+      .select('status, rollback_conflicts, rollback_failed').eq('id', jobId).single();
+    if (finalError) errors.push(finalError.message);
+    if (finalJob?.status !== 'rolled_back' && !errors.length) errors.push('Rollback não concluído integralmente; consulte o histórico.');
+    return { success: errors.length === 0 && conflicts === 0, rolledBack, conflicts, errors };
   } catch (err: any) {
     return { success: false, rolledBack: 0, conflicts: 0, errors: [err.message || 'Erro ao executar rollback.'] };
   }
