@@ -236,7 +236,7 @@ export async function POST(req: Request) {
       .eq('user_id', userId)
       .maybeSingle();
 
-    let resolvedSlug = slug || catalog_slug || payload.catalogSlug || null;
+    let resolvedSlug = catalog_slug || slug || payload.catalogSlug || null;
     if (!resolvedSlug) {
       if (existingSettingsRow?.catalog_slug) {
         resolvedSlug = existingSettingsRow.catalog_slug;
@@ -446,11 +446,11 @@ export async function POST(req: Request) {
 
     // Determine final price password hash only if provided explicitly
     let finalPricePasswordHash: string | null | undefined;
-    if (typeof price_password_hash === 'string' && price_password_hash.trim()) {
-      finalPricePasswordHash = price_password_hash.trim();
-    } else if (typeof price_password === 'string' && price_password.trim()) {
+    if (typeof price_password === 'string' && price_password.trim()) {
       // server-side hash using sha256 to match client behaviour
       finalPricePasswordHash = crypto.createHash('sha256').update(price_password.trim()).digest('hex');
+    } else if (typeof price_password_hash === 'string' && price_password_hash.trim()) {
+      finalPricePasswordHash = price_password_hash.trim();
     } else if (price_password === '' || price_password_hash === '' || price_password === null || price_password_hash === null) {
       finalPricePasswordHash = null;
     }
@@ -480,6 +480,7 @@ export async function POST(req: Request) {
 
         const missing = extractMissingColumnName(settingsError);
         if (!missing || !(missing in payloadForUpsert)) throw settingsError;
+        if (missing === 'catalog_slug' || missing === 'price_password_hash') throw settingsError;
 
         // remove the missing column and retry
         delete payloadForUpsert[missing];
@@ -498,6 +499,13 @@ export async function POST(req: Request) {
         { error: 'Nenhuma linha foi atualizada. Verifique se o usuário existe.' },
         { status: 500 }
       );
+    }
+
+    if (
+      ('catalog_slug' in settingsPayload && settingsUpsertResult.catalog_slug !== resolvedSlug) ||
+      (finalPricePasswordHash !== undefined && settingsUpsertResult.price_password_hash !== finalPricePasswordHash)
+    ) {
+      return NextResponse.json({ error: 'O banco não confirmou a alteração do catálogo.' }, { status: 500 });
     }
 
     // Upsert profile whatsapp fallback

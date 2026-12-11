@@ -30,6 +30,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import React, { useEffect, useRef, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 
 type Props = {
@@ -46,6 +47,7 @@ export default function SystemSettingsForm({
   initialTab,
 }: Props) {
   const supabase = createClient();
+  const router = useRouter();
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -570,6 +572,10 @@ export default function SystemSettingsForm({
         targetId: targetUserId,
         ...(saveScope === 'tab' ? { save_scope: 'tab' } : {}),
       };
+      // These fields can be inherited from the company or a previous save.
+      delete payload.slug;
+      delete payload.price_password_hash;
+      if (!payload.price_password?.trim()) delete payload.price_password;
 
       try {
         Object.keys(defaultCatalogSettings).forEach((k) => {
@@ -662,9 +668,9 @@ export default function SystemSettingsForm({
         j = null;
       }
 
-      if (!res.ok) {
+      if (!res.ok || !j?.success || !j.settings) {
         const serverMessage =
-          j?.error || j?.message || text || `HTTP ${res.status}`;
+          j?.error || j?.message || 'O servidor não confirmou o salvamento.';
         const err = new Error(serverMessage);
         (err as any).status = res.status;
         toast.error('Erro ao salvar: ' + serverMessage);
@@ -672,9 +678,16 @@ export default function SystemSettingsForm({
       }
 
       // refresh local originalData by merging partial, preserving types
-      const merged = normalizeSettingsRow({ ...(originalData || {}), ...partial });
+      const saved = { ...partial };
+      if ('catalog_slug' in partial) saved.catalog_slug = j.settings.catalog_slug;
+      if ('price_password' in partial) {
+        saved.price_password = '';
+        saved.price_password_hash = j.settings.price_password_hash;
+      }
+      const merged = normalizeSettingsRow({ ...(originalData || {}), ...saved });
       setOriginalData(merged);
-      setFormData((p: any) => ({ ...p, ...partial }));
+      setFormData((p: any) => ({ ...p, ...saved }));
+      router.refresh();
       devLogSettings('quickSave:updatedSnapshot', merged);
 
       // Provide frontend feedback about public_catalog sync when available
@@ -922,8 +935,6 @@ export default function SystemSettingsForm({
       // -------------------------------------------------------
       // 3. Executar e avaliar resultados
       // -------------------------------------------------------
-      devLogSettings('handleSaveAll:mergedCatalog', mergedCatalog);
-
       const results = await Promise.allSettled(tasks);
 
       const failed = results.filter(
@@ -950,13 +961,9 @@ export default function SystemSettingsForm({
         console.warn('[handleSaveAll] upsert retornou sem linhas afetadas');
         toast.warning('Nenhuma linha foi atualizada no banco. Verifique suas permissões.');
       } else {
-        const updatedSnapshot = normalizeSettingsRow({ ...(originalData || {}), ...mergedCatalog });
-        setOriginalData(updatedSnapshot);
-        setFormData((fd: any) => ({ ...(fd || {}), ...mergedCatalog }));
         setSaveProgress(100);
         setSaveStepText('Configurações salvas com sucesso!');
         toast.success('Configurações salvas com sucesso!');
-        devLogSettings('handleSaveAll:newSnapshot', updatedSnapshot);
       }
     } catch (err: any) {
       console.error('Erro crítico no salvamento:', err);
