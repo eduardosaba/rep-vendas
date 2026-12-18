@@ -1,3 +1,4 @@
+import { catalogVariantKey } from '@/lib/utils/catalog-variant-identity';
 import { notFound, redirect } from 'next/navigation';
 import { createClient } from '@/lib/supabase/server';
 import CatalogRichLayout from '@/components/catalogo/CatalogRichLayout';
@@ -701,7 +702,7 @@ export default async function CatalogPage({ params, searchParams }: Props) {
 
       const counts = new Map<string, number>();
       effectiveProducts?.forEach((p: any) => {
-        const key = p.reference_id || p.reference_code || p.id;
+        const key = catalogVariantKey(p);
         const current = counts.get(key) || 0;
         counts.set(key, current + 1);
       });
@@ -710,7 +711,7 @@ export default async function CatalogPage({ params, searchParams }: Props) {
         const gallery = p.product_images || [];
         const primary = gallery.find((i: any) => i.is_primary);
         const displayUrl = primary ? primary.url : (gallery[0]?.url || p.image_url || p.external_image_url);
-        const variantCount = counts.get(p.reference_id || p.reference_code || p.id) || 1;
+        const variantCount = counts.get(catalogVariantKey(p)) || 1;
 
         if (displayUrl) {
           return { ...p, image_url: displayUrl, variant_count: variantCount };

@@ -1,5 +1,6 @@
 'use client';
 
+import { catalogVariantIdentity, sameCatalogVariant } from '@/lib/utils/catalog-variant-identity';
 import { useRep } from '@/components/catalogo/RepProvider';
 import { generateOrderPDF } from '@/lib/generateOrderPDF';
 import { createClient } from '@/lib/supabase/client';
@@ -1898,8 +1899,8 @@ export function StoreProvider({
       (async () => {
         try {
           const client = createClient();
-          const ref = value.reference_id || value.reference_code || null;
-          if (!ref) return;
+          if (!catalogVariantIdentity(value)) return;
+          const brand = typeof value.brand === 'string' ? value.brand : value.brand?.name;
 
           let query = client
             .from('products')
@@ -1907,16 +1908,12 @@ export function StoreProvider({
             .eq('user_id', value.user_id)
             .eq('is_active', true);
 
-          if (value.reference_id) {
-            query = query.eq('reference_id', value.reference_id);
-          } else {
-            query = query.eq('reference_code', value.reference_code);
-          }
+          query = query.eq('reference_id', value.reference_id).eq('brand', brand);
 
           const { data } = await query;
 
           if (data && Array.isArray(data) && data.length > 0) {
-            const variants = data as any[];
+            const variants = (data as any[]).filter((p) => sameCatalogVariant(value, p));
             const active = variants.find((p) => p.id === value.id) || value;
 
             setModals((current: any) => {

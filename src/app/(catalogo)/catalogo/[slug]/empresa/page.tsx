@@ -1,3 +1,4 @@
+import { catalogVariantKey } from '@/lib/utils/catalog-variant-identity';
 import { notFound } from 'next/navigation';
 import { Metadata, ResolvingMetadata } from 'next';
 import { createClient } from '@/lib/supabase/server';
@@ -575,7 +576,7 @@ export default async function Page({ params }: PageProps) {
   // Calcular variantes agrupadas por referência
   const counts = new Map<string, number>();
   rawProducts?.forEach((p: any) => {
-    const key = p.reference_id || p.reference_code || p.id;
+    const key = catalogVariantKey(p);
     const current = counts.get(key) || 0;
     counts.set(key, current + 1);
   });
@@ -590,7 +591,7 @@ export default async function Page({ params }: PageProps) {
       p.image_url ||
       p.external_image_url ||
       null;
-    const variantCount = counts.get(p.reference_id || p.reference_code || p.id) || 1;
+    const variantCount = counts.get(catalogVariantKey(p)) || 1;
 
     return {
       ...p,

@@ -1,5 +1,6 @@
 'use client';
 
+import { catalogVariantIdentity, sameCatalogVariant } from '@/lib/utils/catalog-variant-identity';
 import { ProductVariants } from '@/components/product/ProductVariants';
 import { Button } from '@/components/ui/button';
 import { ensure480w, upgradeTo1200w } from '@/lib/imageHelpers';
@@ -247,7 +248,7 @@ export function StoreModals() {
     modals.product || null
   );
   const [variantList, setVariantList] = useState<any[]>(
-    (modals.product as any)?.variants || []
+    ((modals.product as any)?.variants || []).filter((v: any) => sameCatalogVariant(modals.product, v))
   );
 
   const dedupeById = (arr: any[] | undefined) => {
@@ -277,18 +278,13 @@ export function StoreModals() {
       (prod as any).variants.length > 0
     ) {
       const rawVars = (prod as any).variants as any[];
-      const filteredByUser = store?.user_id
-        ? rawVars.filter(
-            (v) => String(v.user_id) === String(store.user_id) || !v.user_id
-          )
-        : rawVars;
-      setVariantList(dedupeById(filteredByUser));
+      setVariantList(dedupeById(rawVars.filter((v) => sameCatalogVariant(prod, v))));
     } else {
       setVariantList([]);
     }
     setCurrentImageIndex(0);
     setDetailQuantity(1);
-  }, [modals.product, store?.user_id]);
+  }, [modals.product]);
 
   useEffect(() => {
     let mounted = true;
@@ -332,45 +328,11 @@ export function StoreModals() {
   useEffect(() => {
     let mounted = true;
 
-    const getBaseModelPrefix = (refCode: string, brandName: string): string => {
-      if (!refCode) return '';
-      const cleanRef = refCode.trim();
-      const cleanBrand = (brandName || '').trim();
-
-      let refWithoutBrand = cleanRef;
-      if (cleanBrand && cleanRef.toLowerCase().startsWith(cleanBrand.toLowerCase())) {
-        refWithoutBrand = cleanRef.slice(cleanBrand.length).trim();
-      }
-
-      const parts = refWithoutBrand.split(/\s+/).filter(Boolean);
-      if (parts.length === 0) return cleanRef;
-
-      const modelPart = parts[0];
-
-      if (cleanBrand && cleanRef.toLowerCase().startsWith(cleanBrand.toLowerCase())) {
-        const brandPrefix = cleanRef.slice(0, cleanBrand.length).trim();
-        return `${brandPrefix} ${modelPart}`;
-      }
-
-      return modelPart;
-    };
-
     const loadVariants = async () => {
       try {
-        const prod = modals.product || activeProduct;
-        if (!prod) return;
-
-        const refCode = String(prod.reference_code || prod.name || '').trim();
-        const brandName = typeof prod.brand === 'string' ? prod.brand : (prod.brand as any)?.name || '';
-        const baseModelPrefix = getBaseModelPrefix(refCode, brandName);
-
-        if (
-          variantList &&
-          variantList.length > 0 &&
-          (variantList[0]?.reference_id === prod.reference_id || variantList.some((v: any) => v.id === prod.id))
-        ) {
-          // Já carregado
-        }
+        const prod = modals.product;
+        if (!prod || !catalogVariantIdentity(prod)) return;
+        const brandName = typeof prod.brand === 'string' ? prod.brand : prod.brand?.name;
 
         let query = supabase
           .from('products')
@@ -379,23 +341,9 @@ export function StoreModals() {
           )
           .eq('is_active', true);
 
-        if (prod.reference_id && prod.reference_id !== prod.reference_code) {
-          if (baseModelPrefix && baseModelPrefix.length >= 3) {
-            query = query.or(`reference_id.eq.${prod.reference_id},reference_code.ilike.${baseModelPrefix}%`);
-          } else {
-            query = query.eq('reference_id', prod.reference_id);
-          }
-        } else if (baseModelPrefix && baseModelPrefix.length >= 3) {
-          query = query.ilike('reference_code', `${baseModelPrefix}%`);
-        } else if (prod.reference_id) {
-          query = query.eq('reference_id', prod.reference_id);
-        } else {
-          return;
-        }
-
-        if (brandName) {
-          query = query.ilike('brand', `%${brandName}%`);
-        }
+        query = query.eq('reference_id', prod.reference_id)
+          .eq('brand', brandName)
+          .eq('user_id', prod.user_id);
 
         const { data, error } = await query.order('id', { ascending: true });
 
@@ -420,12 +368,7 @@ export function StoreModals() {
           };
         });
 
-        const filtered = store?.user_id
-          ? (normalized as any[]).filter(
-              (p) => String(p.user_id) === String(store.user_id) || !p.user_id
-            )
-          : (normalized as any[]);
-        setVariantList(dedupeById(filtered));
+        setVariantList(dedupeById(normalized.filter((p: any) => sameCatalogVariant(prod, p))));
       } catch (e) {
         console.error('[store-modals] loadVariants error', e);
       }
@@ -437,8 +380,10 @@ export function StoreModals() {
     };
   }, [
     modals.product?.reference_id,
-    activeProduct?.reference_id,
-    store.user_id,
+    modals.product?.id,
+    modals.product?.brand,
+    modals.product?.user_id,
+    supabase,
   ]);
 
   const productImages = useMemo(() => {
@@ -1099,7 +1044,7 @@ export function StoreModals() {
                     <div className="mb-6">
                       <ProductVariants
                         currentReferenceId={displayProduct?.reference_id}
-                        variants={variantList}
+                        variants={variantList.filter((v) => sameCatalogVariant(modals.product, v))}
                         currentProductId={displayProduct?.id}
                         onVariantSelect={async (variant) => {
                           try {
